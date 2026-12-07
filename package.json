@@ -1,0 +1,27 @@
+{
+  "name": "jb-roadlines-erp",
+  "version": "1.0.0",
+  "description": "JB Roadlines ERP — Full MERN Stack Transport Management System",
+  "private": true,
+  "workspaces": [
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "concurrently \"npm run server\" \"npm run client\"",
+    "server": "npm run dev -w server",
+    "client": "npm run dev -w client",
+    "build": "npm run build -w client",
+    "install:all": "npm install",
+    "start": "npm start -w server",
+    "seed": "node server/scripts/seed.js",
+    "seed:production": "node server/scripts/clean_and_seed_production.js"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  },
+  "engines": {
+    "node": ">=18.0.0",
+    "npm": ">=9.0.0"
+  }
+}

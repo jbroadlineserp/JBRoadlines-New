@@ -32,7 +32,7 @@ import {
 // ── Navigation items ─────────────────────────────────────────────────────────
 const NAV_ITEMS = [
   { label: 'Dashboard', path: '/', icon: <FaTachometerAlt />, roles: ['all'], mobile: true },
-  { label: 'Enquiries', path: '/enquiries', icon: <FaInbox />, roles: ['all'], mobile: true },
+  { label: 'Inquiries', path: '/inquiries', icon: <FaInbox />, roles: ['all'], mobile: true },
   { label: 'Fleet', path: '/fleet', icon: <FaTruck />, roles: ['all'], mobile: true },
   { label: 'Drivers', path: '/drivers', icon: <FaIdCard />, roles: ['all'], mobile: false },
   { label: 'Attendance', path: '/drivers/attendance', icon: <FaCalendarAlt />, roles: ['all'], mobile: false },

@@ -74,7 +74,8 @@ function App() {
         {/* ── Protected App ───────────────────────────────────────────────────── */}
         <Route path="/" element={<ProtectedRoute><DashboardLayout /></ProtectedRoute>}>
           <Route index element={<DashboardPage />} />
-          <Route path="enquiries" element={<EnquiriesPage />} />
+          <Route path="inquiries" element={<EnquiriesPage />} />
+          <Route path="enquiries" element={<Navigate to="/inquiries" replace />} />
 
           {/* Fleet */}
           <Route path="fleet" element={<FleetPage />} />

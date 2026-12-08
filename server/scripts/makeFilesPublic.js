@@ -8,10 +8,11 @@
 
 const path = require('path');
 require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
+require('dotenv').config({ path: path.resolve(__dirname, '../../.env') });
 
 const { db, bucket, admin } = require('../config/firebase');
 
-const BUCKET_NAME = process.env.FIREBASE_STORAGE_BUCKET || 'jbroadlines.firebasestorage.app';
+const BUCKET_NAME = process.env.FIREBASE_STORAGE_BUCKET || 'jb-roadlines.firebasestorage.app';
 const BASE_URL = `https://storage.googleapis.com/${BUCKET_NAME}`;
 
 // Collections that have document URL fields to update

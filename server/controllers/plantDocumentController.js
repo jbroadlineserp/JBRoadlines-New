@@ -62,7 +62,7 @@ exports.deletePlantDocument = async (req, res, next) => {
     // Attempt to delete the file from Firebase Storage
     if (doc.fileUrl) {
       try {
-        const BUCKET_NAME = process.env.FIREBASE_STORAGE_BUCKET || 'jbroadlines.firebasestorage.app';
+        const BUCKET_NAME = process.env.FIREBASE_STORAGE_BUCKET || 'jb-roadlines.firebasestorage.app';
         const BASE_URL = `https://storage.googleapis.com/${BUCKET_NAME}/`;
         if (doc.fileUrl.startsWith(BASE_URL)) {
           const storagePath = doc.fileUrl.replace(BASE_URL, '');

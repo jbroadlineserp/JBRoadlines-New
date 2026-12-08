@@ -1,7 +1,8 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, Suspense } from 'react';
 import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '@hooks/useAuth';
-import { useTodayAttendanceStatus } from '@hooks/useData';
+import { useTodayAttendanceStatus, useExpiryAlerts } from '@hooks/useData';
+import { daysUntil } from '@utils';
 import toast from 'react-hot-toast';
 import { useTheme } from '@context/ThemeContext';
 import ExpiryAlertBanner from '@components/alerts/ExpiryAlertBanner';
@@ -76,6 +77,36 @@ export default function DashboardLayout() {
 
   // ── First-time-of-the-day Driver Attendance Enforcement ───────────────────
   const { data: attendanceStatus } = useTodayAttendanceStatus({ enabled: !!user });
+  const { vehicleAlerts, driverAlerts } = useExpiryAlerts(30);
+
+  const liveAlerts = [];
+  (vehicleAlerts || []).forEach((v) => {
+    const docTypes = ['rc', 'insurance', 'pollution', 'fitness', 'permit', 'nationalPermit', 'statePermit', 'roadTax', 'lifetimeTax', 'cll', 'loanClosing', 'cylinderInsurance', 'speedGovernor', 'absCertificate'];
+    docTypes.forEach((t) => {
+      const exp = v.documents?.[t]?.expiryDate;
+      if (!exp) return;
+      const d = daysUntil(exp);
+      if (d !== null && d <= 30) {
+        liveAlerts.push({
+          id: `veh-${v._id}-${t}`,
+          title: `${v.registrationNumber || 'Vehicle'} ${t.toUpperCase()} ${d < 0 ? 'Expired' : 'Expiring'}`,
+          subtitle: d < 0 ? `Expired ${Math.abs(d)} day(s) ago` : `Expires in ${d} day(s)`,
+          path: `/fleet/${v._id}`,
+        });
+      }
+    });
+  });
+  (driverAlerts || []).forEach((dr) => {
+    const d = daysUntil(dr.licenseExpiryDate);
+    if (d !== null && d <= 30) {
+      liveAlerts.push({
+        id: `drv-${dr._id}`,
+        title: `Driver ${dr.name || ''} License ${d < 0 ? 'Expired' : 'Expiring'}`,
+        subtitle: d < 0 ? `Expired ${Math.abs(d)} day(s) ago` : `Expires in ${d} day(s)`,
+        path: `/drivers/${dr._id}`,
+      });
+    }
+  });
 
   useEffect(() => {
     if (attendanceStatus && attendanceStatus.isComplete === false) {
@@ -126,10 +157,23 @@ export default function DashboardLayout() {
       <aside
         className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''} ${mobileSidebarOpen ? 'mobile-open' : ''}`}
       >
-        {/* Logo */}
+        {/* Logo (mobile/tablet) */}
         <div className="sidebar-logo">
           <img src={logoImg} alt="JB Roadlines Logo" className="sidebar-logo-icon w-8 h-8 object-contain rounded-md bg-white/10 p-0.5" />
           <span>JB Roadlines</span>
+        </div>
+
+        {/* Desktop Sidebar Toggle (3 lines inside sidebar) */}
+        <div className="sidebar-toggle-bar">
+          <button
+            type="button"
+            className="hamburger"
+            onClick={handleToggleSidebar}
+            title={sidebarCollapsed ? 'Open sidebar' : 'Collapse sidebar'}
+            aria-label="Toggle sidebar"
+          >
+            <FaBars />
+          </button>
         </div>
 
         {/* Nav links */}
@@ -179,7 +223,12 @@ export default function DashboardLayout() {
         {/* Top Header */}
         <header className="header">
           <div className="header-left">
-            <button className="hamburger" onClick={handleToggleSidebar}>
+            <button
+              type="button"
+              className="hamburger mobile-only-hamburger"
+              onClick={handleToggleSidebar}
+              aria-label="Toggle mobile menu"
+            >
               {mobileSidebarOpen ? <FaTimes /> : <FaBars />}
             </button>
             <div className="header-logo flex items-center gap-2">
@@ -204,29 +253,36 @@ export default function DashboardLayout() {
                 title="Alerts"
               >
                 <FaBell />
-                <span className="header-badge" />
+                {liveAlerts.length > 0 && <span className="header-badge" />}
               </button>
 
               {showNotifications && (
                 <div className="absolute right-0 top-full mt-2 w-80 bg-surface-800/95 backdrop-blur-xl border border-surface-700/50 rounded-xl shadow-lg z-50 p-5">
                   <div className="flex items-center justify-between mb-3">
                     <h4 className="font-heading font-semibold text-surface-100">Alerts</h4>
-                    <span className="badge badge-danger text-xs">3 New</span>
+                    {liveAlerts.length > 0 && (
+                      <span className="badge badge-danger text-xs">{liveAlerts.length} New</span>
+                    )}
                   </div>
-                  <ul className="space-y-3 text-sm">
-                    <li className="pb-3 border-b border-surface-700/50">
-                      <p className="text-surface-200">🚨 MH-12-PQ-9876 Insurance Expired</p>
-                      <span className="text-xs text-surface-500">Expired 2 days ago</span>
-                    </li>
-                    <li className="pb-3 border-b border-surface-700/50">
-                      <p className="text-surface-200">⚠️ Driver Sunil Kumar License expiring</p>
-                      <span className="text-xs text-surface-500">Expires in 15 days</span>
-                    </li>
-                    <li>
-                      <p className="text-surface-200">🚛 Trip #TR-1025 awaiting invoice</p>
-                      <span className="text-xs text-surface-500">Delivered yesterday</span>
-                    </li>
-                  </ul>
+                  {liveAlerts.length === 0 ? (
+                    <p className="text-sm text-surface-400 py-2">No new notifications.</p>
+                  ) : (
+                    <ul className="space-y-3 text-sm max-h-64 overflow-y-auto">
+                      {liveAlerts.map((alert) => (
+                        <li
+                          key={alert.id}
+                          onClick={() => {
+                            setShowNotifications(false);
+                            navigate(alert.path);
+                          }}
+                          className="pb-3 last:pb-0 border-b last:border-b-0 border-surface-700/50 cursor-pointer hover:opacity-80"
+                        >
+                          <p className="text-surface-200">{alert.title}</p>
+                          <span className="text-xs text-surface-500">{alert.subtitle}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               )}
             </div>
@@ -256,7 +312,18 @@ export default function DashboardLayout() {
         {/* Page content */}
         <main className="page-container">
           <ExpiryAlertBanner />
-          <Outlet />
+          <Suspense
+            fallback={
+              <div className="w-full min-h-[50vh] flex flex-col items-center justify-center gap-3 p-8">
+                <div className="w-8 h-8 rounded-full border-2 border-surface-700 border-t-accent-500 animate-spin" />
+                <span className="text-xs text-surface-400 font-medium">Loading page...</span>
+              </div>
+            }
+          >
+            <div key={location.pathname} className="page-transition">
+              <Outlet />
+            </div>
+          </Suspense>
         </main>
       </div>
 

@@ -1,12 +1,37 @@
 const Trip = require('../models/Trip');
 const Vehicle = require('../models/Vehicle');
 const Driver = require('../models/Driver');
+const Customer = require('../models/Customer');
 const DriverAttendance = require('../models/DriverAttendance');
 const Expense = require('../models/Expense');
 const Plant = require('../models/Plant');
 const { buildQuery } = require('../utils/queryBuilder');
+const { getMonthKey } = require('../models/firestoreQueryUtils');
 const { syncTripExpenseToDriverLedger, deleteTripLedgerEntries } = require('../utils/driverLedgerHelper');
 const { generatePlantTruckDetailsPDF } = require('../utils/reportGenerator');
+const {
+  checkDuplicateErv,
+  registerErv,
+  unregisterErv,
+  syncActiveTrip,
+  removeActiveTrip,
+  refreshDashboardSummary,
+  trackDriverMonth,
+} = require('../utils/summaryManager');
+
+// Helper to resolve denormalized display names on trip payload
+async function enrichTripDenormFields(payload) {
+  const out = { ...payload };
+  const [veh, drv, cust] = await Promise.all([
+    out.vehicle ? Vehicle.findById(out.vehicle) : Promise.resolve(null),
+    out.driver ? Driver.findById(out.driver) : Promise.resolve(null),
+    out.customer ? Customer.findById(out.customer) : Promise.resolve(null),
+  ]);
+  if (veh && !out.vehicleRegNo) out.vehicleRegNo = veh.registrationNumber || null;
+  if (drv && !out.driverName) out.driverName = drv.name || null;
+  if (cust && !out.customerName) out.customerName = cust.companyName || null;
+  return { enriched: out, veh, drv, cust };
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // @desc    Get all trips
@@ -16,7 +41,7 @@ const { generatePlantTruckDetailsPDF } = require('../utils/reportGenerator');
 exports.getTrips = async (req, res, next) => {
   try {
     const queryParams = { ...req.query };
-    
+
     // Extract date range params
     const { dateFrom, dateTo } = queryParams;
     delete queryParams.dateFrom;
@@ -34,7 +59,7 @@ exports.getTrips = async (req, res, next) => {
       queryParams.invoice = null;
     }
 
-    // Handle flexible pickupPlant and pickupPlantId filtering (strictly matches selected plant without cross-matching distinct locations)
+    // Handle flexible pickupPlant and pickupPlantId filtering
     let manualPlantFilter = null;
     const plantParam = queryParams.pickupPlant || queryParams.pickupPlantId;
     if (plantParam) {
@@ -48,10 +73,7 @@ exports.getTrips = async (req, res, next) => {
         try {
           const safeLookup = plantVal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           const matchedPlant = await Plant.findOne({
-            $or: [
-              { _id: plantVal },
-              { name: new RegExp(`^${safeLookup}$`, 'i') }
-            ]
+            $or: [{ _id: plantVal }, { name: new RegExp(`^${safeLookup}$`, 'i') }],
           });
           if (matchedPlant) {
             plantId = String(matchedPlant._id);
@@ -65,41 +87,31 @@ exports.getTrips = async (req, res, next) => {
         const conditions = [
           { pickupPlant: new RegExp(`^${safePlantName}$`, 'i') },
           { pickupPlant: plantName },
-          { pickupPlant: plantVal }
+          { pickupPlant: plantVal },
         ];
 
-        if (plantId) {
-          conditions.push({ pickupPlantId: plantId });
-        }
+        if (plantId) conditions.push({ pickupPlantId: plantId });
         conditions.push({ pickupPlantId: plantVal });
 
-        // Extract distinctive location tokens (excluding common corporate/industry words)
         const commonWords = new Set(['IOCL', 'BPCL', 'HPCL', 'LPG', 'BOTTLING', 'PLANT', 'M/S', 'DEPOT', 'TERMINAL', 'LTD', 'LIMITED', 'CORPORATION']);
-        const tokens = plantName.split(/[\s\-_/,]+/).map(t => t.trim()).filter(t => t.length > 2 && !commonWords.has(t.toUpperCase()));
-
-        if (tokens.length > 0) {
-          tokens.forEach(token => {
-            const safeToken = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            conditions.push({ pickupPlant: new RegExp(`\\b${safeToken}\\b`, 'i') });
-          });
-        }
+        const tokens = plantName.split(/[\s\-_/,]+/).map((t) => t.trim()).filter((t) => t.length > 2 && !commonWords.has(t.toUpperCase()));
+        tokens.forEach((token) => {
+          const safeToken = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          conditions.push({ pickupPlant: new RegExp(`\\b${safeToken}\\b`, 'i') });
+        });
 
         manualPlantFilter = { $or: conditions };
       }
     }
 
     const { query, pagination } = buildQuery(queryParams, Trip);
-
-    // Apply date range filter & plant filter
     const filter = query.getFilter();
     if (manualPlantFilter) {
       Object.assign(filter, manualPlantFilter);
     }
     if (dateFrom || dateTo) {
       filter.scheduledDeparture = {};
-      if (dateFrom) {
-        filter.scheduledDeparture.$gte = new Date(dateFrom);
-      }
+      if (dateFrom) filter.scheduledDeparture.$gte = new Date(dateFrom);
       if (dateTo) {
         const toDate = new Date(dateTo);
         toDate.setHours(23, 59, 59, 999);
@@ -107,7 +119,19 @@ exports.getTrips = async (req, res, next) => {
       }
     }
 
-    const total = await query.model.countDocuments(filter);
+    // Compute total from monthly headers if filter is empty or status-only (0 chunk reads!)
+    let total;
+    const filterKeys = Object.keys(filter);
+    if (filterKeys.length === 0) {
+      const headers = await Trip.getMonthHeaders();
+      total = headers.reduce((s, h) => s + (Number(h.totalCount) || 0), 0);
+    } else if (filterKeys.length === 1 && typeof filter.status === 'string') {
+      const headers = await Trip.getMonthHeaders();
+      total = headers.reduce((s, h) => s + (Number(h.stats?.byStatus?.[filter.status]) || 0), 0);
+    } else {
+      total = await query.model.countDocuments(filter);
+    }
+
     pagination.total = total;
     pagination.pages = Math.ceil(total / pagination.limit);
 
@@ -154,15 +178,15 @@ exports.createTrip = async (req, res, next) => {
   try {
     req.body.createdBy = req.user.id;
 
-    // ── Enforce Today's Driver Attendance ─────────────────────────────────────
+    // ── Enforce Today's Driver Attendance (1 day doc + 1 driver shard) ────────
     const todayMidnight = new Date();
     todayMidnight.setUTCHours(0, 0, 0, 0);
     const allDrivers = await Driver.find({});
-    const activeDrivers = (allDrivers || []).filter(d => d.isActive !== false);
+    const activeDrivers = (allDrivers || []).filter((d) => d.isActive !== false);
     if (activeDrivers.length > 0) {
       const todayRecords = await DriverAttendance.find({ date: todayMidnight });
-      const markedDriverIds = new Set(todayRecords.map(r => String(typeof r.driver === 'object' ? r.driver._id : r.driver)));
-      const isComplete = activeDrivers.every(d => markedDriverIds.has(String(d._id || d.id)));
+      const markedDriverIds = new Set(todayRecords.map((r) => String(typeof r.driver === 'object' ? r.driver._id : r.driver)));
+      const isComplete = activeDrivers.every((d) => markedDriverIds.has(String(d._id || d.id)));
       if (!isComplete) {
         return res.status(400).json({
           success: false,
@@ -172,42 +196,34 @@ exports.createTrip = async (req, res, next) => {
       }
     }
 
-    // ERV Number is required
     if (!req.body.ervNumber || String(req.body.ervNumber).trim() === '') {
       return res.status(400).json({ success: false, message: 'ERV Number is required.' });
     }
 
-    // ── Prevent duplicate ERV numbers ──────────────────────────────────────────
-    if (req.body.ervNumber && String(req.body.ervNumber).trim() !== '') {
-      const duplicate = await Trip.findOne({ ervNumber: String(req.body.ervNumber).trim() });
-      if (duplicate) {
-        return res.status(400).json({
-          success: false,
-          message: `ERV Number '${req.body.ervNumber}' is already used in another trip. Please use a unique ERV Number.`,
-        });
-      }
+    const normalizedErv = String(req.body.ervNumber).trim();
+    req.body.ervNumber = normalizedErv;
+
+    // ── O(1) Duplicate ERV check via recordIndex/erv_shard_000 ────────────────
+    const existingErv = await checkDuplicateErv(normalizedErv);
+    if (existingErv) {
+      return res.status(400).json({
+        success: false,
+        message: `ERV Number '${req.body.ervNumber}' is already used in another trip. Please use a unique ERV Number.`,
+      });
     }
 
     // Look up plant loading price
     if (req.body.pickupPlantId) {
-      const Plant = require('../models/Plant');
       const plant = await Plant.findById(req.body.pickupPlantId);
       if (plant) {
         let plantLoadingPrice = 0;
-        if (req.body.loadingPriceType === '342') {
-          plantLoadingPrice = plant.loadingPrice342 || 0;
-        } else if (req.body.loadingPriceType === '525') {
-          plantLoadingPrice = plant.loadingPrice525 || 0;
-        } else if (req.body.loadingPriceType === 'custom') {
-          plantLoadingPrice = Number(req.body.customLoadingPrice) || 0;
-        } else {
-          plantLoadingPrice = plant.loadingPrice || 0;
-        }
+        if (req.body.loadingPriceType === '342') plantLoadingPrice = plant.loadingPrice342 || 0;
+        else if (req.body.loadingPriceType === '525') plantLoadingPrice = plant.loadingPrice525 || 0;
+        else if (req.body.loadingPriceType === 'custom') plantLoadingPrice = Number(req.body.customLoadingPrice) || 0;
+        else plantLoadingPrice = plant.loadingPrice || 0;
 
         if (plantLoadingPrice > 0) {
-          if (!req.body.expenses) {
-            req.body.expenses = [];
-          }
+          if (!req.body.expenses) req.body.expenses = [];
           req.body.expenses.push({
             type: 'loading_unloading',
             amount: plantLoadingPrice,
@@ -218,7 +234,11 @@ exports.createTrip = async (req, res, next) => {
       }
     }
 
-    const trip = await Trip.create(req.body);
+    const { enriched } = await enrichTripDenormFields(req.body);
+    const trip = await Trip.create(enriched);
+
+    const monthKey = getMonthKey(trip.scheduledDeparture || trip.createdAt, true);
+    await registerErv(normalizedErv, monthKey, trip._id, 'chunk_000');
 
     // Update vehicle and driver status
     if (trip.vehicle) {
@@ -228,18 +248,23 @@ exports.createTrip = async (req, res, next) => {
       await Driver.findByIdAndUpdate(trip.driver, {
         status: 'on_trip',
         currentVehicle: trip.vehicle || null,
+        currentVehicleRegNo: trip.vehicleRegNo || null,
       });
+      await trackDriverMonth(trip.driver, 'activeTripMonths', trip.scheduledDeparture || trip.createdAt);
     }
 
     // Sync auto-added expense to driver ledger
     if (trip.expenses && trip.expenses.length > 0) {
       const autoExpense = trip.expenses.find(
-        (e) => e.type === 'loading_unloading' && e.description.startsWith('Auto-added plant loading price')
+        (e) => e.type === 'loading_unloading' && e.description && e.description.startsWith('Auto-added plant loading price')
       );
       if (autoExpense) {
         await syncTripExpenseToDriverLedger(trip, autoExpense, 'create', req.user.id);
       }
     }
+
+    await syncActiveTrip(trip);
+    await refreshDashboardSummary();
 
     try {
       const { bustFinanceCache } = require('./financeController');
@@ -257,11 +282,6 @@ exports.createTrip = async (req, res, next) => {
 // @route   PUT /api/v1/trips/:id
 // @access  Private
 // ─────────────────────────────────────────────────────────────────────────────
-// ─────────────────────────────────────────────────────────────────────────────
-// @desc    Update trip
-// @route   PUT /api/v1/trips/:id
-// @access  Private
-// ─────────────────────────────────────────────────────────────────────────────
 exports.updateTrip = async (req, res, next) => {
   try {
     const trip = await Trip.findById(req.params.id);
@@ -269,34 +289,29 @@ exports.updateTrip = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Trip not found.' });
     }
 
-    // ── Check duplicate ERV number ──────────────────────────────────────────
+    const oldErv = trip.ervNumber;
     if (req.body.ervNumber && String(req.body.ervNumber).trim() !== '') {
       const normalizedErv = String(req.body.ervNumber).trim();
-      const duplicate = await Trip.findOne({ ervNumber: normalizedErv });
-      if (duplicate && String(duplicate._id || duplicate.id) !== String(req.params.id)) {
-        return res.status(400).json({
-          success: false,
-          message: `ERV Number '${req.body.ervNumber}' is already used in another trip. Please use a unique ERV Number.`,
-        });
+      if (normalizedErv !== oldErv) {
+        const existingErv = await checkDuplicateErv(normalizedErv);
+        if (existingErv) {
+          const [, , existingTripId] = existingErv.split('|');
+          if (existingTripId !== String(req.params.id)) {
+            return res.status(400).json({
+              success: false,
+              message: `ERV Number '${req.body.ervNumber}' is already used in another trip. Please use a unique ERV Number.`,
+            });
+          }
+        }
       }
       req.body.ervNumber = normalizedErv;
     }
 
-    // ── Safe Merge: preserve existing sub-object fields ─────────────────────
-    if (req.body.freight && trip.freight) {
-      req.body.freight = { ...trip.freight, ...req.body.freight };
-    }
-    if (req.body.cargo && trip.cargo) {
-      req.body.cargo = { ...trip.cargo, ...req.body.cargo };
-    }
-    if (req.body.origin && trip.origin) {
-      req.body.origin = { ...trip.origin, ...req.body.origin };
-    }
-    if (req.body.destination && trip.destination) {
-      req.body.destination = { ...trip.destination, ...req.body.destination };
-    }
+    if (req.body.freight && trip.freight) req.body.freight = { ...trip.freight, ...req.body.freight };
+    if (req.body.cargo && trip.cargo) req.body.cargo = { ...trip.cargo, ...req.body.cargo };
+    if (req.body.origin && trip.origin) req.body.origin = { ...trip.origin, ...req.body.origin };
+    if (req.body.destination && trip.destination) req.body.destination = { ...trip.destination, ...req.body.destination };
 
-    // ── If vehicle changed while in active trip ──────────────────────────────
     const oldVehicleId = trip.vehicle ? String(typeof trip.vehicle === 'object' ? trip.vehicle._id : trip.vehicle) : null;
     const newVehicleId = req.body.vehicle ? String(typeof req.body.vehicle === 'object' ? req.body.vehicle._id : req.body.vehicle) : null;
 
@@ -307,7 +322,6 @@ exports.updateTrip = async (req, res, next) => {
       }
     }
 
-    // ── If driver changed while in active trip ───────────────────────────────
     const oldDriverId = trip.driver ? String(typeof trip.driver === 'object' ? trip.driver._id : trip.driver) : null;
     const newDriverId = req.body.driver ? String(typeof req.body.driver === 'object' ? req.body.driver._id : req.body.driver) : null;
 
@@ -321,19 +335,23 @@ exports.updateTrip = async (req, res, next) => {
       }
     }
 
-    // ── Never overwrite immutable identifiers ───────────────────────────────
     delete req.body._id;
     delete req.body.id;
     delete req.body.tripNumber;
     delete req.body.createdAt;
     delete req.body.createdBy;
 
-    const updated = await Trip.findByIdAndUpdate(req.params.id, req.body, {
+    const { enriched } = await enrichTripDenormFields(req.body);
+    const updated = await Trip.findByIdAndUpdate(req.params.id, enriched, {
       new: true,
       runValidators: true,
     });
 
-    // ── If completed/cancelled — free up vehicle and driver ───────────────────
+    if (updated.ervNumber && updated.ervNumber !== oldErv) {
+      if (oldErv) await unregisterErv(oldErv);
+      await registerErv(updated.ervNumber, getMonthKey(updated.scheduledDeparture || updated.createdAt, true), updated._id, 'chunk_000');
+    }
+
     if (['completed', 'cancelled'].includes(req.body.status)) {
       const activeVehicle = updated.vehicle || trip.vehicle;
       const activeDriver = updated.driver || trip.driver;
@@ -341,19 +359,20 @@ exports.updateTrip = async (req, res, next) => {
         await Vehicle.findByIdAndUpdate(activeVehicle, { status: 'idle' });
       }
       if (activeDriver) {
+        const inc = { totalTrips: req.body.status === 'completed' ? 1 : 0 };
+        if (req.body.status === 'completed' && req.body.actualKm) {
+          inc.totalKms = Number(req.body.actualKm);
+        }
         await Driver.findByIdAndUpdate(activeDriver, {
           status: 'available',
           currentVehicle: null,
-          $inc: { totalTrips: req.body.status === 'completed' ? 1 : 0 },
+          $inc: inc,
         });
-
-        if (req.body.status === 'completed' && req.body.actualKm) {
-          await Driver.findByIdAndUpdate(activeDriver, {
-            $inc: { totalKms: req.body.actualKm },
-          });
-        }
       }
     }
+
+    await syncActiveTrip(updated);
+    await refreshDashboardSummary();
 
     try {
       const { bustFinanceCache } = require('./financeController');
@@ -386,28 +405,20 @@ exports.updateTripStatus = async (req, res, next) => {
     if (actualArrival) updateData.actualArrival = actualArrival;
     if (actualKm !== undefined) updateData.actualKm = actualKm;
 
-    // ── If completed/cancelled — free up vehicle and driver ───────────────────
     if (['completed', 'cancelled'].includes(status)) {
       if (trip.vehicle) {
         await Vehicle.findByIdAndUpdate(trip.vehicle, { status: 'idle' });
       }
-
       if (trip.driver) {
-        const driverUpdate = {
-          status: 'available',
-          currentVehicle: null,
-        };
+        const driverUpdate = { status: 'available', currentVehicle: null };
         if (status === 'completed') {
           driverUpdate.$inc = { totalTrips: 1 };
-          if (actualKm) {
-            driverUpdate.$inc.totalKms = actualKm;
-          }
+          if (actualKm) driverUpdate.$inc.totalKms = Number(actualKm);
         }
         await Driver.findByIdAndUpdate(trip.driver, driverUpdate);
       }
     }
 
-    // ── If in_transit — update vehicle and driver status ──────────────────────
     if (status === 'in_transit') {
       if (trip.vehicle) {
         await Vehicle.findByIdAndUpdate(trip.vehicle, { status: 'in_transit' });
@@ -427,6 +438,9 @@ exports.updateTripStatus = async (req, res, next) => {
       .populate('vehicle', 'registrationNumber vehicleType')
       .populate('driver', 'name phone')
       .populate('customer', 'companyName');
+
+    await syncActiveTrip(updated);
+    await refreshDashboardSummary();
 
     res.status(200).json({
       success: true,
@@ -454,7 +468,6 @@ exports.addTripExpense = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Trip not found.' });
     }
 
-    // Sync last added expense to driver ledger if relevant
     if (trip.expenses && trip.expenses.length > 0) {
       const newExpense = trip.expenses[trip.expenses.length - 1];
       await syncTripExpenseToDriverLedger(trip, newExpense, 'create', req.user ? req.user.id : null);
@@ -480,17 +493,23 @@ exports.addTripExpense = async (req, res, next) => {
             amount: amt,
             totalAmount: amt,
             linkedTrip: trip._id,
+            linkedTripNumber: trip.tripNumber || null,
             linkedVehicle: typeof trip.vehicle === 'object' ? (trip.vehicle._id || trip.vehicle.id || trip.vehicle) : trip.vehicle,
+            linkedVehicleRegNo: trip.vehicleRegNo || null,
             linkedDriver: typeof trip.driver === 'object' ? (trip.driver._id || trip.driver.id || trip.driver) : trip.driver,
+            linkedDriverName: trip.driverName || null,
             expenseDate: newExpense.date ? new Date(newExpense.date) : new Date(),
             description: newExpense.description || typeStr,
             createdBy: req.user ? req.user.id : null,
+            paidByName: req.user?.name || null,
           });
         }
       } catch (expErr) {
-        // ignore duplicate or non-fatal expense creation errors
+        // non-fatal
       }
     }
+
+    await refreshDashboardSummary();
 
     try {
       const { bustFinanceCache } = require('./financeController');
@@ -518,20 +537,16 @@ exports.deleteTrip = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Cannot delete a trip that is in transit.' });
     }
 
-    // Release vehicle and driver if trip was active
     if (['loading', 'scheduled', 'unloading'].includes(trip.status)) {
-      if (trip.vehicle) {
-        await Vehicle.findByIdAndUpdate(trip.vehicle, { status: 'idle' });
-      }
-      if (trip.driver) {
-        await Driver.findByIdAndUpdate(trip.driver, { status: 'available', currentVehicle: null });
-      }
+      if (trip.vehicle) await Vehicle.findByIdAndUpdate(trip.vehicle, { status: 'idle' });
+      if (trip.driver) await Driver.findByIdAndUpdate(trip.driver, { status: 'available', currentVehicle: null });
     }
 
     await trip.deleteOne();
-    
-    // Delete all ledger entries associated with this trip
+    if (trip.ervNumber) await unregisterErv(trip.ervNumber);
+    await removeActiveTrip(trip._id);
     await deleteTripLedgerEntries(trip._id);
+    await refreshDashboardSummary();
 
     res.status(200).json({ success: true, message: 'Trip deleted.' });
   } catch (err) {
@@ -551,34 +566,30 @@ exports.bulkDeleteTrips = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'No trip IDs provided for bulk deletion.' });
     }
 
-    const trips = await Trip.find({ _id: { $in: ids } });
-    if (trips.length === 0) {
-      return res.status(404).json({ success: false, message: 'No matching trips found.' });
-    }
-
     let deletedCount = 0;
     let skippedCount = 0;
 
-    for (const trip of trips) {
+    for (const id of ids) {
+      const trip = await Trip.findById(id);
+      if (!trip) continue;
       if (trip.status === 'in_transit') {
         skippedCount++;
         continue;
       }
 
-      // Release vehicle and driver if active
       if (['loading', 'scheduled', 'unloading'].includes(trip.status)) {
-        if (trip.vehicle) {
-          await Vehicle.findByIdAndUpdate(trip.vehicle, { status: 'idle' });
-        }
-        if (trip.driver) {
-          await Driver.findByIdAndUpdate(trip.driver, { status: 'available', currentVehicle: null });
-        }
+        if (trip.vehicle) await Vehicle.findByIdAndUpdate(trip.vehicle, { status: 'idle' });
+        if (trip.driver) await Driver.findByIdAndUpdate(trip.driver, { status: 'available', currentVehicle: null });
       }
 
       await trip.deleteOne();
+      if (trip.ervNumber) await unregisterErv(trip.ervNumber);
+      await removeActiveTrip(trip._id);
       await deleteTripLedgerEntries(trip._id);
       deletedCount++;
     }
+
+    if (deletedCount > 0) await refreshDashboardSummary();
 
     let message = `${deletedCount} trip${deletedCount === 1 ? '' : 's'} deleted successfully.`;
     if (skippedCount > 0) {

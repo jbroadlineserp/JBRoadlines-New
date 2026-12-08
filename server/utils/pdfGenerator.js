@@ -15,6 +15,7 @@ const { formatDate, formatDateTime, formatCurrency, numberToWords } = require('.
 if (!process.env.COMPANY_BANK_NAME) {
   try {
     require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
+    require('dotenv').config({ path: path.resolve(__dirname, '..', '..', '.env') });
   } catch (e) {
     // Ignore if dotenv cannot be loaded
   }

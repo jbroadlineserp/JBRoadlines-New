@@ -7,6 +7,7 @@ import ProtectedRoute from '@components/layout/ProtectedRoute';
 
 // ── Layout ─────────────────────────────────────────────────────────────────────
 import DashboardLayout from '@components/layout/DashboardLayout';
+import GlobalSelectEnhancer from '@components/common/GlobalSelectEnhancer';
 
 // ── Fallback Loader ────────────────────────────────────────────────────────────
 const PageLoader = () => (
@@ -60,7 +61,9 @@ const PublicRoute = ({ children }) => {
 
 function App() {
   return (
-    <Suspense fallback={<PageLoader />}>
+    <>
+      <GlobalSelectEnhancer />
+      <Suspense fallback={<PageLoader />}>
       <Routes>
         {/* ── Public ──────────────────────────────────────────────────────────── */}
         <Route path="/login" element={<PublicRoute><LoginPage /></PublicRoute>} />
@@ -111,7 +114,8 @@ function App() {
         {/* ── 404 ─────────────────────────────────────────────────────────────── */}
         <Route path="*" element={<NotFoundPage />} />
       </Routes>
-    </Suspense>
+      </Suspense>
+    </>
   );
 }
 

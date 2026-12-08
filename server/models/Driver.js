@@ -1,6 +1,8 @@
-const { FirestoreModel } = require('./firestoreHelper');
+const { FirestoreModel, nextCounter } = require('./firestoreHelper');
 
 const Driver = new FirestoreModel('drivers', {
+  mode: 'shardedMaster',
+  idPrefix: 'drv',
   virtuals: {
     licenseDaysLeft: (doc) => {
       if (!doc.licenseExpiryDate) return null;
@@ -11,11 +13,13 @@ const Driver = new FirestoreModel('drivers', {
       return doc.documents?.aadhar?.number || null;
     },
   },
-  beforeCreate: async (data, id) => {
+  beforeCreate: async (data) => {
     if (!data.employeeId) {
-      const count = await Driver.countDocuments();
-      data.employeeId = `JBR-DRV-${String(count + 1).padStart(4, '0')}`;
+      const seq = await nextCounter('drivers');
+      data.employeeId = `JBR-DRV-${String(seq).padStart(4, '0')}`;
     }
+    if (!Array.isArray(data.activeLedgerMonths)) data.activeLedgerMonths = [];
+    if (!Array.isArray(data.activeTripMonths)) data.activeTripMonths = [];
     return data;
   },
 });

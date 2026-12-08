@@ -4,7 +4,7 @@ const DriverSettlement = require('../models/DriverSettlement');
 const Trip = require('../models/Trip');
 const Plant = require('../models/Plant');
 const DriverAttendance = require('../models/DriverAttendance');
-const mongoose = require('mongoose');
+const { trackDriverMonth } = require('../utils/summaryManager');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // @desc    Get ledger entries for a specific driver (with running balance)
@@ -28,10 +28,21 @@ exports.getDriverLedger = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Driver not found' });
     }
 
-    // Fetch all entries for this driver sorted by date ascending to calculate running balance
-    const allEntries = await DriverLedgerEntry.find({ driver: driverId })
-      .sort({ transactionDate: 1 })
-      .populate('createdBy', 'name');
+    // Fetch entries ONLY for months where driver has entries (using activeLedgerMonths when available)
+    let allEntries = [];
+    if (Array.isArray(driver.activeLedgerMonths) && driver.activeLedgerMonths.length > 0) {
+      const monthArrays = await Promise.all(
+        driver.activeLedgerMonths.map((mk) => DriverLedgerEntry._readMonthRecords(mk))
+      );
+      allEntries = monthArrays
+        .flat()
+        .filter((e) => String(typeof e.driver === 'object' ? (e.driver._id || e.driver.id) : e.driver) === String(driverId))
+        .sort((a, b) => new Date(a.transactionDate || a.createdAt) - new Date(b.transactionDate || b.createdAt));
+    } else {
+      allEntries = await DriverLedgerEntry.find({ driver: driverId })
+        .sort({ transactionDate: 1 })
+        .populate('createdBy', 'name');
+    }
 
     let runningBalance = 0;
     const entriesWithBalance = allEntries.map(entry => {
@@ -145,13 +156,19 @@ exports.createManualLedgerEntry = async (req, res, next) => {
 
     const entry = await DriverLedgerEntry.create({
       driver: driverId,
+      driverName: driver.name || null,
       entryType,
       amount,
       type,
       description,
       transactionDate: safeTxDate,
       createdBy: req.user.id,
+      createdByName: req.user.name || null,
     });
+
+    await trackDriverMonth(driverId, 'activeLedgerMonths', safeTxDate);
+    const balDelta = type === 'credit' ? Number(amount) : -Number(amount);
+    await Driver.findByIdAndUpdate(driverId, { $inc: { outstandingBalance: balDelta } });
 
     res.status(201).json({
       success: true,
@@ -205,26 +222,13 @@ exports.calculateMonthlySettlement = async (req, res, next) => {
     const startDate = new Date(year, month - 1, 1);
     const endDate = new Date(year, month, 1);
 
-    // Sum up the debits in that month
-    const ledgerStats = await DriverLedgerEntry.aggregate([
-      {
-        $match: {
-          driver: driverId,
-          transactionDate: { $gte: startDate, $lt: endDate },
-        },
-      },
-      {
-        $group: {
-          _id: '$entryType',
-          total: { $sum: '$amount' },
-        },
-      },
+    const monthKey = `${year}-${String(month).padStart(2, '0')}`;
+    const [attMonthDoc, ledgerHeaders] = await Promise.all([
+      DriverAttendance.getMonthlySummaryDoc(month, year),
+      DriverLedgerEntry.getMonthHeaders([monthKey]),
     ]);
 
-    const statsMap = {};
-    ledgerStats.forEach(s => {
-      statsMap[s._id] = s.total;
-    });
+    const statsMap = ledgerHeaders[0]?.driverTotals?.[driverId]?.byEntryType || {};
 
     // Fetch trips for this driver in this month (not cancelled)
     const trips = await Trip.find({
@@ -324,23 +328,12 @@ exports.calculateMonthlySettlement = async (req, res, next) => {
     // Count present days or unique trip days for per-day calculation
     const totalMonthDays = new Date(year, month, 0).getDate() || 30;
 
-    let presentAttendanceCount = 0;
-    let paidLeaveCount = 0;
-    let halfDayCount = 0;
-    let explicitAbsentCount = 0;
-    try {
-      const records = await DriverAttendance.find({
-        driver: driverId,
-        date: { $gte: startDate, $lt: endDate }
-      });
-      records.forEach(r => {
-        const s = (r.status || '').toLowerCase();
-        if (s === 'present') presentAttendanceCount++;
-        else if (['paid_leave', 'leave_with_pay', 'holiday'].includes(s)) paidLeaveCount++;
-        else if (s === 'half_day') halfDayCount++;
-        else if (s === 'absent') explicitAbsentCount++;
-      });
-    } catch (_) {}
+    // Count attendance directly from monthly summary doc (0 day reads!)
+    const dAtt = attMonthDoc?.summary?.[driverId] || { present: 0, absent: 0, half_day: 0, paid_leave: 0 };
+    const presentAttendanceCount = dAtt.present || 0;
+    const paidLeaveCount = dAtt.paid_leave || 0;
+    const halfDayCount = dAtt.half_day || 0;
+    const explicitAbsentCount = dAtt.absent || 0;
 
     const uniqueTripDays = new Set(
       trips
@@ -610,94 +603,51 @@ exports.getDriverDashboardSummary = async (req, res, next) => {
     const month = parseInt(req.query.month) || new Date().getMonth() + 1;
     const year = parseInt(req.query.year) || new Date().getFullYear();
 
-    const drivers = await Driver.find({ isActive: true });
-
-    // Range for monthly deductions query
+    const monthKey = `${year}-${String(month).padStart(2, '0')}`;
     const startDate = new Date(year, month - 1, 1);
     const endDate = new Date(year, month, 1);
 
-    // Aggregate monthly ledger data grouped by driver
-    const monthlyStats = await DriverLedgerEntry.aggregate([
-      {
-        $match: {
-          transactionDate: { $gte: startDate, $lt: endDate },
-        },
-      },
-      {
-        $group: {
-          _id: { driver: '$driver', entryType: '$entryType' },
-          total: { $sum: '$amount' },
-        },
-      },
+    // Read ONLY 1 driver shard, 1 monthly ledger header, 1 attendance summary, 1 settlement doc, and this month's trips!
+    const [drivers, ledgerHeaders, attMonthDoc, settlements, monthTrips] = await Promise.all([
+      Driver.find({ isActive: true }),
+      DriverLedgerEntry.getMonthHeaders(),
+      DriverAttendance.getMonthlySummaryDoc(month, year),
+      DriverSettlement.find({ month, year }),
+      Trip.find({
+        status: { $ne: 'cancelled' },
+        scheduledDeparture: { $gte: startDate, $lt: endDate },
+      }),
     ]);
 
-    // Aggregate overall running balances (outstanding balance) for all time
-    const overallStats = await DriverLedgerEntry.aggregate([
-      {
-        $group: {
-          _id: '$driver',
-          totalCredits: { $sum: { $cond: [{ $eq: ['$type', 'credit'] }, '$amount', 0] } },
-          totalDebits: { $sum: { $cond: [{ $eq: ['$type', 'debit'] }, '$amount', 0] } },
-        },
-      },
-    ]);
-
-    // Fetch settlements for the selected month/year
-    const settlements = await DriverSettlement.find({ month, year });
     const settlementMap = {};
-    settlements.forEach(s => {
-      if (s.driver) {
-        settlementMap[s.driver.toString()] = s;
-      }
+    settlements.forEach((s) => {
+      if (s.driver) settlementMap[String(s.driver)] = s;
     });
 
     const monthlyStatsMap = {};
-    monthlyStats.forEach(stat => {
-      if (stat._id && stat._id.driver) {
-        const dKey = stat._id.driver.toString();
-        if (!monthlyStatsMap[dKey]) {
-          monthlyStatsMap[dKey] = {};
-        }
-        monthlyStatsMap[dKey][stat._id.entryType] = stat.total;
-      }
-    });
-
     const overallStatsMap = {};
-    overallStats.forEach(stat => {
-      if (stat._id) {
-        overallStatsMap[stat._id.toString()] = stat.totalCredits - stat.totalDebits;
-      }
+    ledgerHeaders.forEach((lh) => {
+      Object.entries(lh.driverTotals || {}).forEach(([dId, totals]) => {
+        overallStatsMap[dId] = (overallStatsMap[dId] || 0) + ((Number(totals.totalCredits) || 0) - (Number(totals.totalDebits) || 0));
+        if (lh.monthKey === monthKey) {
+          monthlyStatsMap[dId] = totals.byEntryType || {};
+        }
+      });
     });
 
-    // Fetch attendance for all drivers in the selected month
-    const attendanceRecords = await DriverAttendance.find({
-      date: { $gte: startDate, $lt: endDate }
-    });
     const attendanceMap = {};
-    attendanceRecords.forEach(r => {
-      const dKey = r.driver ? r.driver.toString() : '';
-      if (!attendanceMap[dKey]) {
-        attendanceMap[dKey] = { present: 0, absent: 0, halfDay: 0, paidLeave: 0 };
-      }
-      const s = (r.status || '').toLowerCase();
-      if (s === 'present') attendanceMap[dKey].present++;
-      else if (s === 'absent') attendanceMap[dKey].absent++;
-      else if (s === 'half_day') attendanceMap[dKey].halfDay++;
-      else if (['paid_leave', 'leave_with_pay', 'holiday'].includes(s)) attendanceMap[dKey].paidLeave++;
+    Object.entries(attMonthDoc?.summary || {}).forEach(([dId, st]) => {
+      attendanceMap[dId] = {
+        present: st.present || 0,
+        absent: st.absent || 0,
+        halfDay: st.half_day || 0,
+        paidLeave: st.paid_leave || 0,
+      };
     });
 
-    // Fetch month trips for fallback active days
-    const monthTrips = await Trip.find({
-      status: { $ne: 'cancelled' },
-      $or: [
-        { scheduledDeparture: { $gte: startDate, $lt: endDate } },
-        { createdAt: { $gte: startDate, $lt: endDate } },
-        { actualArrival: { $gte: startDate, $lt: endDate } }
-      ]
-    });
     const driverTripDaysMap = {};
-    monthTrips.forEach(t => {
-      const dKey = t.driver ? t.driver.toString() : '';
+    monthTrips.forEach((t) => {
+      const dKey = t.driver ? String(t.driver) : '';
       if (!driverTripDaysMap[dKey]) driverTripDaysMap[dKey] = new Set();
       const d = t.actualArrival || t.scheduledDeparture || t.createdAt;
       if (d) driverTripDaysMap[dKey].add(new Date(d).toISOString().slice(0, 10));
@@ -879,27 +829,25 @@ exports.getDriverReports = async (req, res, next) => {
       case 'salary_payable':
       case 'outstanding':
       default:
-        // Outstanding Balance Report / Salary Payable Report
-        const allDrivers = await Driver.find({ isActive: true });
-        const allBalances = await DriverLedgerEntry.aggregate([
-          {
-            $group: {
-              _id: '$driver',
-              outstanding: { $sum: { $cond: [{ $eq: ['$type', 'credit'] }, '$amount', { $subtract: [0, '$amount'] }] } },
-              loading: { $sum: { $cond: [{ $eq: ['$entryType', 'loading_charges'] }, '$amount', 0] } },
-              unloading: { $sum: { $cond: [{ $eq: ['$entryType', 'unloading_charges'] }, '$amount', 0] } },
-              kharchi: { $sum: { $cond: [{ $eq: ['$entryType', 'kharchi'] }, '$amount', 0] } },
-              advance: { $sum: { $cond: [{ $eq: ['$entryType', 'advance'] }, '$amount', 0] } },
-              other: { $sum: { $cond: [{ $eq: ['$entryType', 'other_expense'] }, '$amount', 0] } },
-            },
-          },
+        // Outstanding Balance Report / Salary Payable Report (uses monthly headers, 0 chunk reads!)
+        const [allDrivers, allLedgerHeaders] = await Promise.all([
+          Driver.find({ isActive: true }),
+          DriverLedgerEntry.getMonthHeaders(),
         ]);
-
         const balanceMap = {};
-        allBalances.forEach(b => {
-          if (b._id) {
-            balanceMap[b._id.toString()] = b;
-          }
+        allLedgerHeaders.forEach((lh) => {
+          Object.entries(lh.driverTotals || {}).forEach(([dId, tot]) => {
+            if (!balanceMap[dId]) {
+              balanceMap[dId] = { outstanding: 0, loading: 0, unloading: 0, kharchi: 0, advance: 0, other: 0 };
+            }
+            balanceMap[dId].outstanding += (Number(tot.totalCredits) || 0) - (Number(tot.totalDebits) || 0);
+            const bt = tot.byEntryType || {};
+            balanceMap[dId].loading += Number(bt.loading_charges) || 0;
+            balanceMap[dId].unloading += Number(bt.unloading_charges) || 0;
+            balanceMap[dId].kharchi += Number(bt.kharchi) || 0;
+            balanceMap[dId].advance += Number(bt.advance) || 0;
+            balanceMap[dId].other += Number(bt.other_expense) || 0;
+          });
         });
 
         reportData = allDrivers.map(d => {

@@ -12,6 +12,7 @@ const colors = require('colors');
 
 // ── Load Environment Variables ──────────────────────────────────────────────
 dotenv.config({ path: path.resolve(__dirname, '.env') });
+dotenv.config({ path: path.resolve(__dirname, '..', '.env') });
 
 // ── DB Connection ────────────────────────────────────────────────────────────
 const connectDB = require('./config/db');
@@ -196,7 +197,7 @@ app.use('/api/v1/mileage',           mileageRoutes);
 app.get('/api/v1/admin/make-files-public', async (req, res, next) => {
   try {
     const { db, bucket } = require('./config/firebase');
-    const BUCKET_NAME = process.env.FIREBASE_STORAGE_BUCKET || 'jbroadlines.firebasestorage.app';
+    const BUCKET_NAME = process.env.FIREBASE_STORAGE_BUCKET || 'jb-roadlines.firebasestorage.app';
     const BASE_URL = `https://storage.googleapis.com/${BUCKET_NAME}`;
 
     const COLLECTIONS_WITH_URLS = [

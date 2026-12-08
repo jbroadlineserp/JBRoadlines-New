@@ -4,6 +4,9 @@ const crypto = require('crypto');
 const { FirestoreModel } = require('./firestoreHelper');
 
 const User = new FirestoreModel('users', {
+  mode: 'individual',
+  idPrefix: 'u',
+  cacheTTL: 60000,
   beforeCreate: async (data, id) => {
     // Hash password if provided
     if (data.password && !data.password.startsWith('$2')) {

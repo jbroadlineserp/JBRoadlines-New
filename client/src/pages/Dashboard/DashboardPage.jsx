@@ -191,19 +191,19 @@ export default function DashboardPage() {
         <div className="flex flex-wrap gap-2">
           <Link
             to="/trips/add"
-            className="inline-flex items-center gap-2 px-4 py-2 bg-primary-600 hover:bg-primary-500 text-white text-sm font-semibold rounded-lg transition-colors shadow-glow"
+            className="inline-flex items-center gap-2 px-4 py-2 bg-primary-600 hover:bg-primary-500 text-white hover:text-white text-sm font-semibold rounded-lg transition-all duration-200 hover:-translate-y-0.5 shadow-glow"
           >
             <FaPlus size={12} /> New Trip
           </Link>
           <Link
             to="/invoices/create"
-            className="inline-flex items-center gap-2 px-4 py-2 bg-accent-500 hover:bg-accent-600 text-white text-sm font-semibold rounded-lg transition-colors"
+            className="inline-flex items-center gap-2 px-4 py-2 bg-accent-500 hover:bg-accent-600 text-white hover:text-white text-sm font-semibold rounded-lg transition-all duration-200 hover:-translate-y-0.5 hover:shadow-lg hover:shadow-accent-500/25"
           >
             <FaFileInvoiceDollar size={12} /> New Invoice
           </Link>
           <Link
             to="/finance/expenses"
-            className="inline-flex items-center gap-2 px-4 py-2 border border-surface-600 text-surface-300 hover:bg-surface-700/50 text-sm font-semibold rounded-lg transition-colors"
+            className="inline-flex items-center gap-2 px-4 py-2 border border-surface-600 text-surface-300 hover:text-surface-100 hover:bg-surface-700/50 text-sm font-semibold rounded-lg transition-all duration-200 hover:-translate-y-0.5"
           >
             <FaMoneyBillWave size={12} /> Record Expense
           </Link>

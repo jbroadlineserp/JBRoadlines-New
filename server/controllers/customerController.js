@@ -2,6 +2,7 @@ const Customer = require('../models/Customer');
 const Invoice = require('../models/Invoice');
 const LedgerEntry = require('../models/LedgerEntry');
 const { buildQuery } = require('../utils/queryBuilder');
+const { getSummaryDoc, refreshDashboardSummary } = require('../utils/summaryManager');
 
 exports.getCustomers = async (req, res, next) => {
   try {
@@ -23,6 +24,7 @@ exports.createCustomer = async (req, res, next) => {
   try {
     req.body.createdBy = req.user.id;
     const customer = await Customer.create(req.body);
+    await refreshDashboardSummary();
     res.status(201).json({ success: true, message: 'Customer added.', data: customer });
   } catch (err) { next(err); }
 };
@@ -39,6 +41,7 @@ exports.deleteCustomer = async (req, res, next) => {
   try {
     const customer = await Customer.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
     if (!customer) return res.status(404).json({ success: false, message: 'Customer not found.' });
+    await refreshDashboardSummary();
     res.status(200).json({ success: true, message: 'Customer deactivated.' });
   } catch (err) { next(err); }
 };
@@ -56,7 +59,11 @@ exports.getCustomerInvoices = async (req, res, next) => {
     }
 
     const { query, pagination } = buildQuery(req.query, Invoice);
-    query.where({ customer: req.params.id });
+    const invFilter = { customer: req.params.id };
+    if (!req.query.from && !req.query.to && Array.isArray(customer.activeInvoiceMonths) && customer.activeInvoiceMonths.length > 0) {
+      invFilter._monthKeys = customer.activeInvoiceMonths;
+    }
+    query.where(invFilter);
 
     const invoices = await query
       .populate('trip', 'tripNumber origin destination')
@@ -86,7 +93,11 @@ exports.getCustomerLedger = async (req, res, next) => {
     }
 
     const { query, pagination } = buildQuery(req.query, LedgerEntry);
-    query.where({ party: req.params.id });
+    const ledFilter = { party: req.params.id };
+    if (!req.query.from && !req.query.to && Array.isArray(customer.activeLedgerMonths) && customer.activeLedgerMonths.length > 0) {
+      ledFilter._monthKeys = customer.activeLedgerMonths;
+    }
+    query.where(ledFilter);
 
     const entries = await query
       .populate('createdBy', 'name')
@@ -126,12 +137,10 @@ exports.getCustomerOutstanding = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Customer not found.' });
     }
 
-    const outstandingInvoices = await Invoice.find({
-      customer: req.params.id,
-      status: { $in: ['sent', 'partially_paid', 'overdue'] },
-    })
-      .select('invoiceNumber invoiceDate dueDate grandTotal amountPaid balanceDue status')
-      .sort({ invoiceDate: -1 });
+    const outstandingDoc = await getSummaryDoc('outstandingInvoices', { invoices: {} });
+    const outstandingInvoices = Object.values(outstandingDoc.invoices || {})
+      .filter((inv) => String(inv.customer) === String(req.params.id))
+      .sort((a, b) => new Date(b.dueDate || 0) - new Date(a.dueDate || 0));
 
     const totalOutstanding = outstandingInvoices.reduce((sum, inv) => sum + inv.balanceDue, 0);
     const overdueInvoices = outstandingInvoices.filter(

@@ -5,6 +5,7 @@ const Plant = require('../models/Plant');
 const Driver = require('../models/Driver');
 const { buildQuery } = require('../utils/queryBuilder');
 const { bustFinanceCache } = require('./financeController');
+const { refreshDashboardSummary } = require('../utils/summaryManager');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // @desc    Get all vehicles (paginated, filterable)
@@ -76,6 +77,7 @@ exports.createVehicle = async (req, res, next) => {
       req.body.assignedPlant = null;
     }
     const vehicle = await Vehicle.create(req.body);
+    await refreshDashboardSummary();
     if (typeof bustFinanceCache === 'function') bustFinanceCache();
     res.status(201).json({ success: true, message: 'Vehicle added successfully.', data: vehicle });
   } catch (err) {
@@ -126,9 +128,13 @@ exports.updateVehicle = async (req, res, next) => {
       if (oldDriverId && String(oldDriverId) !== String(newDriverId)) {
         await Driver.findByIdAndUpdate(oldDriverId, { $set: { currentVehicle: null } });
       }
-      // Set currentVehicle on the newly-assigned driver
+      // Set currentVehicle on the newly-assigned driver and denormalize currentDriverName
       if (newDriverId) {
+        const drv = await Driver.findById(newDriverId);
+        if (drv) req.body.currentDriverName = drv.name || null;
         await Driver.findByIdAndUpdate(newDriverId, { $set: { currentVehicle: req.params.id } });
+      } else {
+        req.body.currentDriverName = null;
       }
     }
 
@@ -139,6 +145,7 @@ exports.updateVehicle = async (req, res, next) => {
     if (!vehicle) {
       return res.status(404).json({ success: false, message: 'Vehicle not found.' });
     }
+    await refreshDashboardSummary();
     if (typeof bustFinanceCache === 'function') bustFinanceCache();
     res.status(200).json({ success: true, message: 'Vehicle updated.', data: vehicle });
   } catch (err) {
@@ -161,6 +168,7 @@ exports.deleteVehicle = async (req, res, next) => {
     if (!vehicle) {
       return res.status(404).json({ success: false, message: 'Vehicle not found.' });
     }
+    await refreshDashboardSummary();
     res.status(200).json({ success: true, message: 'Vehicle deactivated.' });
   } catch (err) {
     next(err);

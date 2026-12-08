@@ -93,6 +93,7 @@ exports.createCCLedgerEntry = async (req, res, next) => {
       reference: reference ? reference.trim() : '',
       narration: narration ? narration.trim() : '',
       createdBy: req.user ? req.user.id : null,
+      createdByName: req.user?.name || null,
       createdAt: new Date(),
     };
 

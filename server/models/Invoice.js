@@ -1,7 +1,11 @@
-const { FirestoreModel } = require('./firestoreHelper');
+const { FirestoreModel, nextCounter } = require('./firestoreHelper');
 
 const Invoice = new FirestoreModel('invoices', {
-  beforeCreate: async (data, id) => {
+  mode: 'monthly',
+  idPrefix: 'inv',
+  inlineFirst: true,
+  dateFields: ['invoiceDate', 'createdAt'],
+  beforeCreate: async (data) => {
     if (!data.invoiceNumber) {
       let isIOCL = false;
       let vendorCode = '11036986';
@@ -10,6 +14,7 @@ const Invoice = new FirestoreModel('invoices', {
         const Customer = require('./Customer');
         const customerObj = await Customer.findById(data.customer);
         if (customerObj) {
+          if (!data.customerName) data.customerName = customerObj.companyName || null;
           const nameUpper = (customerObj.companyName || '').toUpperCase();
           if (nameUpper.includes('INDIAN OIL') || nameUpper.includes('IOCL')) {
             isIOCL = true;
@@ -26,20 +31,18 @@ const Invoice = new FirestoreModel('invoices', {
         const invDate = data.invoiceDate ? new Date(data.invoiceDate) : new Date();
         const mm = String(invDate.getMonth() + 1).padStart(2, '0');
         const yy = String(invDate.getFullYear()).slice(-2);
-        const ioclCount = await Invoice.countDocuments({ customer: data.customer });
-        const seq = String(ioclCount + 1).padStart(2, '0');
+        const seqNum = await nextCounter('invoices', `byIoclCustomer.${data.customer}`);
+        const seq = String(seqNum).padStart(2, '0');
         data.invoiceNumber = `IOCL/${vendorCode}${mm}${yy}${seq}`;
       } else {
-        const count = await Invoice.countDocuments();
-        const fy = (() => {
-          const date = data.invoiceDate ? new Date(data.invoiceDate) : new Date();
-          const y = date.getFullYear();
-          const m = date.getMonth();
-          const start = m >= 3 ? y : y - 1;
-          const end = start + 1;
-          return `${String(start).slice(-2)}-${String(end).slice(-2)}`;
-        })();
-        data.invoiceNumber = `JBR/INV/${fy}/${String(count + 1).padStart(5, '0')}`;
+        const date = data.invoiceDate ? new Date(data.invoiceDate) : new Date();
+        const y = date.getFullYear();
+        const m = date.getMonth();
+        const start = m >= 3 ? y : y - 1;
+        const end = start + 1;
+        const fy = `${String(start).slice(-2)}-${String(end).slice(-2)}`;
+        const seqNum = await nextCounter('invoices', `byFy.${fy}`);
+        data.invoiceNumber = `JBR/INV/${fy}/${String(seqNum).padStart(5, '0')}`;
       }
     }
 
@@ -55,17 +58,33 @@ const Invoice = new FirestoreModel('invoices', {
       });
     }
 
-    const grandTotal = data.grandTotal || 0;
-    const amountPaid = data.amountPaid || 0;
+    const grandTotal = Number(data.grandTotal) || 0;
+    const amountPaid = Number(data.amountPaid) || 0;
     data.balanceDue = grandTotal - amountPaid;
 
     return data;
   },
   beforeUpdate: async (data, existing) => {
-    const grandTotal = data.grandTotal !== undefined ? data.grandTotal : (existing.grandTotal || 0);
-    const amountPaid = data.amountPaid !== undefined ? data.amountPaid : (existing.amountPaid || 0);
+    const grandTotal = data.grandTotal !== undefined ? Number(data.grandTotal) : (Number(existing.grandTotal) || 0);
+    const amountPaid = data.amountPaid !== undefined ? Number(data.amountPaid) : (Number(existing.amountPaid) || 0);
     data.balanceDue = grandTotal - amountPaid;
     return data;
+  },
+  buildMonthSummary: (records) => {
+    let totalBilled = 0;
+    let totalCollected = 0;
+    const byStatus = {};
+    for (const inv of records) {
+      const gt = Number(inv.grandTotal) || 0;
+      const ap = Number(inv.amountPaid) || 0;
+      totalBilled += gt;
+      totalCollected += ap;
+      const st = inv.status || 'draft';
+      if (!byStatus[st]) byStatus[st] = { count: 0, total: 0 };
+      byStatus[st].count += 1;
+      byStatus[st].total += gt;
+    }
+    return { totalBilled, totalCollected, byStatus };
   },
 });
 

@@ -1,11 +1,15 @@
-const { FirestoreModel } = require('./firestoreHelper');
+const { FirestoreModel, nextCounter } = require('./firestoreHelper');
 
 const Customer = new FirestoreModel('customers', {
-  beforeCreate: async (data, id) => {
+  mode: 'shardedMaster',
+  idPrefix: 'cust',
+  beforeCreate: async (data) => {
     if (!data.customerId) {
-      const count = await Customer.countDocuments();
-      data.customerId = `JBR-CUST-${String(count + 1).padStart(4, '0')}`;
+      const seq = await nextCounter('customers');
+      data.customerId = `JBR-CUST-${String(seq).padStart(4, '0')}`;
     }
+    if (!Array.isArray(data.activeInvoiceMonths)) data.activeInvoiceMonths = [];
+    if (!Array.isArray(data.activeLedgerMonths)) data.activeLedgerMonths = [];
     return data;
   },
 });

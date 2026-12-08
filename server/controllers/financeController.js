@@ -10,6 +10,8 @@ const DriverSettlement = require('../models/DriverSettlement');
 const DriverAttendance = require('../models/DriverAttendance');
 const { buildQuery } = require('../utils/queryBuilder');
 const { syncExpenseToDriverLedger } = require('../utils/driverLedgerHelper');
+const { getSummaryDoc, trackCustomerMonth } = require('../utils/summaryManager');
+const { enumerateMonths } = require('../models/firestoreQueryUtils');
 
 // ── Simple in-memory cache (no extra npm package needed) ─────────────────────
 // Stores { data, expiresAt } keyed by a cache key string.
@@ -68,6 +70,9 @@ exports.createLedgerEntry = async (req, res, next) => {
       req.body.isCashExpense = true;
     }
     const entry = await LedgerEntry.create(req.body);
+    if (req.body.party) {
+      await trackCustomerMonth(req.body.party, 'activeLedgerMonths', entry.transactionDate || entry.createdAt);
+    }
     res.status(201).json({ success: true, message: 'Ledger entry created.', data: entry });
   } catch (err) { next(err); }
 };
@@ -114,37 +119,43 @@ function getYearMonth(val) {
 exports.getProfitLoss = async (req, res, next) => {
   try {
     const { from, to, fiscalYear } = req.query;
-    const allEntries = await LedgerEntry.find({});
-    const fromDate = from ? new Date(from) : null;
-    const toDate = to ? new Date(to) : null;
-
-    const filtered = (allEntries || []).filter(entry => {
-      if (fiscalYear && entry.fiscalYear !== fiscalYear) return false;
-      const d = getDocDate(entry.transactionDate || entry.date || entry.createdAt);
-      if (fromDate && d && d < fromDate) return false;
-      if (toDate && d && d > toDate) return false;
-      return true;
-    });
-
     const incomeMap = {};
     const expenseMap = {};
 
-    filtered.forEach(entry => {
-      const amt = Number(entry.amount) || 0;
-      const type = entry.entryType;
-      if (['income', 'payment_received'].includes(type)) {
-        const acct = entry.creditAccount || 'General Income';
-        incomeMap[acct] = (incomeMap[acct] || 0) + amt;
-      } else if (['expense', 'payment_made'].includes(type)) {
-        const acct = entry.debitAccount || 'General Expense';
-        expenseMap[acct] = (expenseMap[acct] || 0) + amt;
-      }
-    });
+    if (!from && !to) {
+      // Fast path: aggregate directly from monthly headers (1 read per month, 0 chunks!)
+      const headers = await LedgerEntry.getMonthHeaders();
+      headers
+        .filter((h) => !fiscalYear || h.fiscalYear === fiscalYear)
+        .forEach((h) => {
+          Object.entries(h.incomeByAccount || {}).forEach(([acct, val]) => {
+            incomeMap[acct] = (incomeMap[acct] || 0) + (Number(val) || 0);
+          });
+          Object.entries(h.expenseByAccount || {}).forEach(([acct, val]) => {
+            expenseMap[acct] = (expenseMap[acct] || 0) + (Number(val) || 0);
+          });
+        });
+    } else {
+      const filter = { transactionDate: {} };
+      if (from) filter.transactionDate.$gte = new Date(from);
+      if (to) filter.transactionDate.$lte = new Date(to);
+      const filtered = (await LedgerEntry.find(filter)).filter((e) => !fiscalYear || e.fiscalYear === fiscalYear);
+      filtered.forEach((entry) => {
+        const amt = Number(entry.amount) || 0;
+        if (['income', 'payment_received'].includes(entry.entryType)) {
+          const acct = entry.creditAccount || 'General Income';
+          incomeMap[acct] = (incomeMap[acct] || 0) + amt;
+        } else if (['expense', 'payment_made'].includes(entry.entryType)) {
+          const acct = entry.debitAccount || 'General Expense';
+          expenseMap[acct] = (expenseMap[acct] || 0) + amt;
+        }
+      });
+    }
 
     const income = Object.entries(incomeMap).map(([_id, total]) => ({ _id, total })).sort((a, b) => b.total - a.total);
     const expenses = Object.entries(expenseMap).map(([_id, total]) => ({ _id, total })).sort((a, b) => b.total - a.total);
 
-    const totalIncome  = income.reduce((s, i) => s + i.total, 0);
+    const totalIncome = income.reduce((s, i) => s + i.total, 0);
     const totalExpense = expenses.reduce((s, i) => s + i.total, 0);
 
     res.status(200).json({
@@ -164,17 +175,26 @@ exports.getProfitLoss = async (req, res, next) => {
 exports.getTrialBalance = async (req, res, next) => {
   try {
     const { fiscalYear } = req.query;
-    const allEntries = await LedgerEntry.find({});
-    const filtered = (allEntries || []).filter(e => !fiscalYear || e.fiscalYear === fiscalYear);
+    const headers = await LedgerEntry.getMonthHeaders();
+    const matchingHeaders = headers.filter((h) => !fiscalYear || h.fiscalYear === fiscalYear);
+    const monthKeys = matchingHeaders.map((h) => h.monthKey);
 
     const debitMap = {};
     const creditMap = {};
 
-    filtered.forEach(e => {
-      const amt = Number(e.amount) || 0;
-      if (e.debitAccount) debitMap[e.debitAccount] = (debitMap[e.debitAccount] || 0) + amt;
-      if (e.creditAccount) creditMap[e.creditAccount] = (creditMap[e.creditAccount] || 0) + amt;
-    });
+    if (monthKeys.length > 0) {
+      const firstDate = new Date(`${monthKeys[monthKeys.length - 1]}-01T00:00:00.000Z`);
+      const lastParts = monthKeys[0].split('-');
+      const lastDate = new Date(Date.UTC(Number(lastParts[0]), Number(lastParts[1]), 0, 23, 59, 59, 999));
+      const entries = await LedgerEntry.find({ transactionDate: { $gte: firstDate, $lte: lastDate } });
+      entries
+        .filter((e) => !fiscalYear || e.fiscalYear === fiscalYear)
+        .forEach((e) => {
+          const amt = Number(e.amount) || 0;
+          if (e.debitAccount) debitMap[e.debitAccount] = (debitMap[e.debitAccount] || 0) + amt;
+          if (e.creditAccount) creditMap[e.creditAccount] = (creditMap[e.creditAccount] || 0) + amt;
+        });
+    }
 
     const debits = Object.entries(debitMap).map(([_id, totalDebit]) => ({ _id, totalDebit }));
     const credits = Object.entries(creditMap).map(([_id, totalCredit]) => ({ _id, totalCredit }));
@@ -198,54 +218,36 @@ exports.getFinanceSummary = async (req, res, next) => {
     const targetYear = year ? parseInt(year, 10) : new Date().getFullYear();
     const targetMonth = month ? parseInt(month, 10) : null;
 
-    const [allTrips, allExpenses, allInvoices] = await Promise.all([
-      Trip.find({ status: { $ne: 'cancelled' } }),
-      Expense.find({}),
-      Invoice.find({}),
+    const monthKeys = targetMonth
+      ? [`${targetYear}-${String(targetMonth).padStart(2, '0')}`]
+      : Array.from({ length: 12 }, (_, i) => `${targetYear}-${String(i + 1).padStart(2, '0')}`);
+
+    // Read ONLY monthly headers (0 chunk reads for trips & expenses!)
+    const [tripHeaders, expenseHeaders, invoiceHeaders] = await Promise.all([
+      Trip.getMonthHeaders(monthKeys),
+      Expense.getMonthHeaders(monthKeys),
+      Invoice.getMonthHeaders(monthKeys),
     ]);
 
-    // Filter trips for selected year/month
-    const filteredTrips = (allTrips || []).filter(t => {
-      const ym = getYearMonth(t.scheduledDeparture || t.createdAt || t.date);
-      if (!ym) return false;
-      if (ym.year !== targetYear) return false;
-      if (targetMonth && ym.month !== targetMonth) return false;
-      return true;
-    });
-
-    // Filter expenses for selected year/month
-    const filteredExpenses = (allExpenses || []).filter(e => {
-      const ym = getYearMonth(e.expenseDate || e.createdAt || e.date);
-      if (!ym) return false;
-      if (ym.year !== targetYear) return false;
-      if (targetMonth && ym.month !== targetMonth) return false;
-      return true;
-    });
-
-    // Filter invoices for selected year/month
-    const filteredInvoices = (allInvoices || []).filter(inv => {
-      const ym = getYearMonth(inv.invoiceDate || inv.createdAt || inv.date);
-      if (!ym) return false;
-      if (ym.year !== targetYear) return false;
-      if (targetMonth && ym.month !== targetMonth) return false;
-      return true;
-    });
-
-    // Calculate revenue: sum of trip freight in that period
-    const totalFreightRevenue = filteredTrips.reduce((sum, t) => sum + (Number(t.freight?.amount) || 0), 0);
-    const invoiceTotalBilled = filteredInvoices.reduce((sum, inv) => sum + (Number(inv.grandTotal) || Number(inv.total) || 0), 0);
+    const totalFreightRevenue = tripHeaders.reduce((s, h) => s + (Number(h.stats?.totalFreight) || 0), 0);
+    const totalTripsCount = tripHeaders.reduce((s, h) => {
+      const cancelled = Number(h.stats?.byStatus?.cancelled) || 0;
+      return s + Math.max(0, (Number(h.totalCount) || 0) - cancelled);
+    }, 0);
+    const invoiceTotalBilled = invoiceHeaders.reduce((s, h) => s + (Number(h.totalBilled) || 0), 0);
+    const totalInvoiceCount = invoiceHeaders.reduce((s, h) => s + (Number(h.totalCount) || 0), 0);
     const totalRevenue = totalFreightRevenue > 0 ? totalFreightRevenue : invoiceTotalBilled;
 
-    // Calculate expenses in that period
-    const totalExpenses = filteredExpenses.reduce((sum, e) => sum + (Number(e.totalAmount) || Number(e.amount) || 0), 0);
+    const totalExpenses = expenseHeaders.reduce((s, h) => s + (Number(h.totalAmount) || 0), 0);
+    const totalExpenseCount = expenseHeaders.reduce((s, h) => s + (Number(h.totalCount) || 0), 0);
 
-    // Invoice breakdown by status
     const statusMap = {};
-    filteredInvoices.forEach(inv => {
-      const st = inv.status || 'draft';
-      if (!statusMap[st]) statusMap[st] = { count: 0, total: 0 };
-      statusMap[st].count += 1;
-      statusMap[st].total += Number(inv.grandTotal) || Number(inv.total) || 0;
+    invoiceHeaders.forEach((h) => {
+      Object.entries(h.byStatus || {}).forEach(([st, val]) => {
+        if (!statusMap[st]) statusMap[st] = { count: 0, total: 0 };
+        statusMap[st].count += Number(val.count) || 0;
+        statusMap[st].total += Number(val.total) || 0;
+      });
     });
     const invoiceStatusBreakdown = Object.entries(statusMap).map(([status, val]) => ({
       _id: status,
@@ -257,18 +259,18 @@ exports.getFinanceSummary = async (req, res, next) => {
       period: { year: targetYear, month: targetMonth || (new Date().getMonth() + 1) },
       revenue: {
         total: totalRevenue,
-        invoiceCount: filteredTrips.length || filteredInvoices.length,
+        invoiceCount: totalTripsCount || totalInvoiceCount,
         byStatus: invoiceStatusBreakdown,
       },
       expenses: {
         total: totalExpenses,
-        expenseCount: filteredExpenses.length,
+        expenseCount: totalExpenseCount,
       },
       profit: totalRevenue - totalExpenses,
       profitMargin: totalRevenue > 0 ? Number(((totalRevenue - totalExpenses) / totalRevenue * 100).toFixed(2)) : 0,
       trips: {
-        total: filteredTrips.length,
-        completed: filteredTrips.length,
+        total: totalTripsCount,
+        completed: totalTripsCount,
         totalFreight: totalFreightRevenue,
       },
     };
@@ -281,7 +283,7 @@ exports.getFinanceSummary = async (req, res, next) => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// @desc    Get month-by-month cashflow data
+// @desc    Get month-by-month cashflow data (reads monthly headers only!)
 // @route   GET /api/v1/finance/cashflow
 // @access  Private (admin, accountant, manager)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -296,56 +298,44 @@ exports.getCashflow = async (req, res, next) => {
     const now = new Date();
     const monthsArr = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-    const [allTrips, allExpenses, allInvoices] = await Promise.all([
-      Trip.find({ status: { $ne: 'cancelled' } }),
-      Expense.find({}),
-      Invoice.find({}),
-    ]);
-
-    // Build timeline buckets for the last N months
     const timeline = [];
     for (let i = limit - 1; i >= 0; i--) {
       const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const y = d.getFullYear();
+      const m = d.getMonth() + 1;
       timeline.push({
-        year: d.getFullYear(),
-        month: d.getMonth() + 1,
+        year: y,
+        month: m,
+        monthKey: `${y}-${String(m).padStart(2, '0')}`,
         monthName: monthsArr[d.getMonth()],
         revenue: 0,
         expenses: 0,
       });
     }
 
-    // Accumulate trip freight revenue into timeline buckets
-    (allTrips || []).forEach(t => {
-      const ym = getYearMonth(t.scheduledDeparture || t.createdAt || t.date);
-      if (!ym) return;
-      const bucket = timeline.find(b => b.year === ym.year && b.month === ym.month);
-      if (bucket) {
-        bucket.revenue += Number(t.freight?.amount) || 0;
+    const monthKeys = timeline.map((b) => b.monthKey);
+    const [tripHeaders, expenseHeaders, invoiceHeaders] = await Promise.all([
+      Trip.getMonthHeaders(monthKeys),
+      Expense.getMonthHeaders(monthKeys),
+      Invoice.getMonthHeaders(monthKeys),
+    ]);
+
+    const tripMap = new Map(tripHeaders.map((h) => [h.monthKey, h]));
+    const expMap = new Map(expenseHeaders.map((h) => [h.monthKey, h]));
+    const invMap = new Map(invoiceHeaders.map((h) => [h.monthKey, h]));
+
+    timeline.forEach((b) => {
+      const th = tripMap.get(b.monthKey);
+      const ih = invMap.get(b.monthKey);
+      const eh = expMap.get(b.monthKey);
+      b.revenue = Number(th?.stats?.totalFreight) || 0;
+      if (b.revenue === 0 && ih) {
+        b.revenue = Number(ih.totalCollected) || Number(ih.totalBilled) || 0;
       }
+      b.expenses = Number(eh?.totalAmount) || 0;
     });
 
-    // Also include any invoice payments if trips freight is missing for that bucket
-    (allInvoices || []).forEach(inv => {
-      const ym = getYearMonth(inv.invoiceDate || inv.createdAt || inv.date);
-      if (!ym) return;
-      const bucket = timeline.find(b => b.year === ym.year && b.month === ym.month);
-      if (bucket && bucket.revenue === 0) {
-        bucket.revenue += Number(inv.amountPaid) || Number(inv.grandTotal) || 0;
-      }
-    });
-
-    // Accumulate expenses
-    (allExpenses || []).forEach(e => {
-      const ym = getYearMonth(e.expenseDate || e.createdAt || e.date);
-      if (!ym) return;
-      const bucket = timeline.find(b => b.year === ym.year && b.month === ym.month);
-      if (bucket) {
-        bucket.expenses += Number(e.totalAmount) || Number(e.amount) || 0;
-      }
-    });
-
-    const monthly = timeline.map(b => ({
+    const monthly = timeline.map((b) => ({
       month: b.monthName,
       year: b.year,
       revenue: Math.round(b.revenue),
@@ -373,7 +363,7 @@ exports.getCashflow = async (req, res, next) => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// @desc    Get top 5 customers by revenue
+// @desc    Get top 5 customers by revenue (reads summary + 1 customer shard)
 // @route   GET /api/v1/finance/top-customers
 // @access  Private (admin, accountant, manager)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -381,57 +371,34 @@ exports.getTopCustomers = async (req, res, next) => {
   try {
     const limit = parseInt(req.query.limit, 10) || 5;
 
-    const [allTrips, allCustomers] = await Promise.all([
-      Trip.find({ status: { $ne: 'cancelled' } }),
+    const [dashboardDoc, allCustomers] = await Promise.all([
+      getSummaryDoc('dashboard', { topCustomers: {} }),
       Customer.find({}),
     ]);
 
     const custMap = {};
-    (allCustomers || []).forEach(c => {
+    (allCustomers || []).forEach((c) => {
       const id = String(c._id || c.id || '');
       if (id) custMap[id] = c;
     });
 
-    const groupMap = {};
-    (allTrips || []).forEach(t => {
-      let custId = '';
-      let custObj = null;
-      if (t.customer) {
-        if (typeof t.customer === 'object') {
-          custId = String(t.customer._id || t.customer.id || '');
-          custObj = t.customer;
-        } else {
-          custId = String(t.customer);
-        }
-      }
-      if (!custId && t.party) {
-        custId = typeof t.party === 'object' ? String(t.party._id || t.party.id || '') : String(t.party);
-      }
-      if (!custId) return;
-
-      if (!groupMap[custId]) {
-        const resolved = custMap[custId] || custObj || {};
-        groupMap[custId] = {
+    const topCustomers = Object.entries(dashboardDoc.topCustomers || {})
+      .map(([custId, stats]) => {
+        const resolved = custMap[custId] || {};
+        return {
           _id: custId,
-          totalRevenue: 0,
-          tripCount: 0,
-          completedTrips: 0,
+          totalRevenue: Number(stats.totalRevenue) || 0,
+          tripCount: Number(stats.tripCount) || 0,
+          completedTrips: Number(stats.tripCount) || 0,
           customer: {
-            companyName: resolved.companyName || resolved.name || 'Customer ' + custId.slice(0, 6),
+            companyName: resolved.companyName || stats.companyName || `Customer ${custId.slice(0, 6)}`,
             contactPerson: resolved.contactPerson || '',
             phone: resolved.phone || '',
-            category: resolved.category || '',
+            category: resolved.category || stats.category || '',
             gstin: resolved.gstin || '',
           },
         };
-      }
-      const rev = Number(t.freight?.amount) || 0;
-      groupMap[custId].totalRevenue += rev;
-      groupMap[custId].tripCount += 1;
-      groupMap[custId].completedTrips += 1;
-    });
-
-    const topCustomers = Object.values(groupMap)
+      })
       .sort((a, b) => b.totalRevenue - a.totalRevenue)
       .slice(0, limit);
 
@@ -533,8 +500,82 @@ exports.getRevenueReports = async (req, res, next) => {
     const toDate = to ? new Date(to) : null;
     if (toDate) toDate.setHours(23, 59, 59, 999);
 
+    // Fast header-only path when no date filter is passed (0 trip chunk reads!)
+    if (!fromDate && !toDate) {
+      const [tripHeaders, allVehicles] = await Promise.all([
+        Trip.getMonthHeaders(),
+        Vehicle.find({}),
+      ]);
+
+      const vehMap = {};
+      (allVehicles || []).forEach(v => {
+        const id = String(v._id || v.id || '');
+        if (id) vehMap[id] = v;
+      });
+
+      const vehicleRevMap = {};
+      const plantRevMap = {};
+      const monthlyRevenue = [];
+
+      for (const th of tripHeaders) {
+        const [yStr, mStr] = String(th.monthKey || '').split('-');
+        const stats = th.stats || {};
+        const byStatus = stats.byStatus || {};
+        const cancelledCount = Number(byStatus.cancelled) || 0;
+        const totalInMonth = (Number(th.totalCount) || Object.values(byStatus).reduce((s, n) => s + (Number(n) || 0), 0)) - cancelledCount;
+
+        if (yStr && mStr) {
+          monthlyRevenue.push({
+            year: Number(yStr),
+            month: Number(mStr),
+            revenue: Number(stats.totalFreight) || 0,
+            tripCount: Math.max(0, totalInMonth),
+          });
+        }
+
+        for (const [vId, vStat] of Object.entries(stats.byVehicle || {})) {
+          if (!vehicleRevMap[vId]) {
+            const resolved = vehMap[vId] || {};
+            vehicleRevMap[vId] = {
+              _id: vId,
+              revenue: 0,
+              tripCount: 0,
+              registrationNumber: resolved.registrationNumber || 'Unknown Vehicle',
+              vehicleType: resolved.vehicleType || '',
+              make: resolved.make || '',
+              model: resolved.model || '',
+            };
+          }
+          vehicleRevMap[vId].revenue += Number(vStat.freightAmount) || 0;
+          vehicleRevMap[vId].tripCount += Number(vStat.tripCount) || 0;
+        }
+
+        for (const [pName, pStat] of Object.entries(stats.byPlant || {})) {
+          if (!plantRevMap[pName]) {
+            plantRevMap[pName] = { _id: pName, plantName: pName, revenue: 0, tripCount: 0 };
+          }
+          plantRevMap[pName].revenue += Number(pStat.freightAmount) || 0;
+          plantRevMap[pName].tripCount += Number(pStat.tripCount) || 0;
+        }
+      }
+
+      const vehicleRevenue = Object.values(vehicleRevMap).sort((a, b) => b.revenue - a.revenue);
+      const plantRevenue = Object.values(plantRevMap).sort((a, b) => b.revenue - a.revenue);
+      monthlyRevenue.sort((a, b) => (b.year !== a.year ? b.year - a.year : b.month - a.month));
+
+      return res.status(200).json({
+        success: true,
+        data: { vehicleRevenue, plantRevenue, monthlyRevenue },
+      });
+    }
+
+    const tripFilter = { status: { $ne: 'cancelled' } };
+    tripFilter.scheduledDeparture = {};
+    if (fromDate) tripFilter.scheduledDeparture.$gte = fromDate;
+    if (toDate) tripFilter.scheduledDeparture.$lte = toDate;
+
     const [allTrips, allVehicles, allPlants] = await Promise.all([
-      Trip.find({ status: { $ne: 'cancelled' } }),
+      Trip.find(tripFilter),
       Vehicle.find({}),
       Plant.find({}),
     ]);
@@ -948,20 +989,43 @@ exports.getVehicleProfitability = async (req, res, next) => {
     const _cached = _getCache(_cacheKey);
     if (_cached) return res.status(200).json(_cached);
 
+    const targetYear = year ? parseInt(year, 10) : null;
+    const targetMonth = month ? parseInt(month, 10) : null;
+
+    // Scope queries ONLY to requested year/month when provided!
+    const tripFilter = { status: { $ne: 'cancelled' } };
+    const expFilter = {};
+    const ledFilter = {};
+    const settleFilter = {};
+    const attFilter = {};
+
+    if (targetYear) {
+      const startD = targetMonth
+        ? new Date(Date.UTC(targetYear, targetMonth - 1, 1))
+        : new Date(Date.UTC(targetYear, 0, 1));
+      const endD = targetMonth
+        ? new Date(Date.UTC(targetYear, targetMonth, 0, 23, 59, 59, 999))
+        : new Date(Date.UTC(targetYear, 11, 31, 23, 59, 59, 999));
+
+      tripFilter.scheduledDeparture = { $gte: startD, $lte: endD };
+      expFilter.expenseDate = { $gte: startD, $lte: endD };
+      ledFilter.transactionDate = { $gte: startD, $lte: endD };
+      attFilter.date = { $gte: startD, $lte: endD };
+      settleFilter.year = targetYear;
+      if (targetMonth) settleFilter.month = targetMonth;
+    }
+
     const vehicleFilter = vehicleId ? { _id: vehicleId } : {};
     const [allVehicles, allPlants, allTrips, allExpenses, allDrivers, allSettlements, allAttendance, allLedgerEntries] = await Promise.all([
       Vehicle.find(vehicleFilter),
       Plant.find({}),
-      Trip.find({ status: { $ne: 'cancelled' } }),
-      Expense.find({}),
+      Trip.find(tripFilter),
+      Expense.find(expFilter),
       Driver.find({}),
-      DriverSettlement.find({}),
-      DriverAttendance.find({}),
-      LedgerEntry.find({}),
+      DriverSettlement.find(settleFilter),
+      DriverAttendance.find(attFilter),
+      LedgerEntry.find(ledFilter),
     ]);
-
-    const targetYear = year ? parseInt(year, 10) : null;
-    const targetMonth = month ? parseInt(month, 10) : null;
 
     const vehicleDriverExpenseMap = buildVehicleDriverExpenseMap({
       allVehicles,

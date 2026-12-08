@@ -88,6 +88,7 @@ exports.createRate = async (req, res, next) => {
     const rate = await FreightMaster.create({
       destinationName: destinationName.trim(),
       pickupPlant,
+      pickupPlantName: plant.name || '',
       km,
       freight342,
       freight525,
@@ -140,11 +141,15 @@ exports.updateRate = async (req, res, next) => {
           // Log changes
           await FreightAuditLog.create({
             freightMaster: rate._id,
+            plantId: rate.pickupPlant || null,
+            destinationName: rate.destinationName || '',
+            plantName: rate.pickupPlantName || '',
             changedField: field,
             previousValue: prevVal,
             newValue: newVal,
             userName: req.user.name || req.user.email,
             updatedBy: req.user.id,
+            timestamp: new Date(),
           });
 
           rate[field] = newVal;
@@ -184,11 +189,15 @@ exports.deleteRate = async (req, res, next) => {
     // Log the status toggle
     await FreightAuditLog.create({
       freightMaster: rate._id,
+      plantId: rate.pickupPlant || null,
+      destinationName: rate.destinationName || '',
+      plantName: rate.pickupPlantName || '',
       changedField: 'isActive',
       previousValue: previousStatus,
       newValue: rate.isActive,
       userName: req.user.name || req.user.email,
       updatedBy: req.user.id,
+      timestamp: new Date(),
     });
 
     await rate.save();

@@ -1,50 +1,41 @@
 const Driver = require('../models/Driver');
 const Trip = require('../models/Trip');
 const DriverAttendance = require('../models/DriverAttendance');
+const DriverLedgerEntry = require('../models/DriverLedgerEntry');
 const { buildQuery } = require('../utils/queryBuilder');
+const { refreshDashboardSummary } = require('../utils/summaryManager');
 
 exports.getDrivers = async (req, res, next) => {
   try {
     req.query.limit = req.query.limit ? parseInt(req.query.limit, 10) : 500;
     const { query, pagination } = buildQuery(req.query, Driver);
-    const drivers = await query.populate('currentVehicle', 'registrationNumber vehicleType currentLocation assignedPlant plant');
+    const [drivers, tripHeaders] = await Promise.all([
+      query.populate('currentVehicle', 'registrationNumber vehicleType currentLocation assignedPlant plant'),
+      Trip.getMonthHeaders(),
+    ]);
 
-    // Aggregate stats and trip plants for all drivers safely
+    // Aggregate driver trip counts and kms directly from monthly trip headers (0 chunk reads!)
     const statsMap = {};
-    try {
-      const allTrips = await Trip.find({ status: { $ne: 'cancelled' } });
-      (allTrips || []).forEach((t) => {
-        const dId = String(t.driver?._id || t.driver?.id || t.driver || '').trim();
-        if (dId) {
-          if (!statsMap[dId]) {
-            statsMap[dId] = { totalTrips: 0, totalKms: 0, recentPlant: null };
-          }
-          statsMap[dId].totalTrips += 1;
-          const km = Number(t.actualKm) || Number(t.distanceKm) || 0;
-          statsMap[dId].totalKms += km;
-          if (t.pickupPlant || t.plant) {
-            statsMap[dId].recentPlant = t.pickupPlant || t.plant;
-          }
-        }
+    (tripHeaders || []).forEach((th) => {
+      Object.entries(th.stats?.byDriver || {}).forEach(([dId, st]) => {
+        if (!statsMap[dId]) statsMap[dId] = { totalTrips: 0, totalKms: 0 };
+        statsMap[dId].totalTrips += Number(st.tripCount) || 0;
+        statsMap[dId].totalKms += Number(st.totalKm) || 0;
       });
-    } catch (aggErr) {
-      console.warn('Trip calculation error in getDrivers:', aggErr.message);
-    }
+    });
 
     const data = (drivers || []).map((d) => {
       const dObj = typeof d?.toObject === 'function' ? d.toObject() : { ...d };
       const driverIdStr = String(d?._id || d?.id || '');
-      const s = statsMap[driverIdStr] || { totalTrips: 0, totalKms: 0 };
+      const s = statsMap[driverIdStr] || { totalTrips: dObj.totalTrips || 0, totalKms: dObj.totalKms || 0 };
       dObj.totalTrips = s.totalTrips;
       dObj.totalKms = s.totalKms;
 
-      const resolvedPlant = dObj.assignedPlant || 
-        dObj.currentVehicle?.currentLocation || 
-        dObj.currentVehicle?.plant || 
-        s.recentPlant || 
+      dObj.assignedPlant =
+        dObj.assignedPlant ||
+        dObj.currentVehicle?.currentLocation ||
+        dObj.currentVehicle?.plant ||
         '';
-
-      dObj.assignedPlant = resolvedPlant;
       return dObj;
     });
 
@@ -57,65 +48,55 @@ exports.getDriver = async (req, res, next) => {
     let driver = await Driver.findById(req.params.id).populate('currentVehicle', 'registrationNumber vehicleType make model currentLocation assignedPlant plant');
     if (!driver) return res.status(404).json({ success: false, message: 'Driver not found.' });
 
-    // Self-heal: if driver has no currentVehicle but a vehicle references this driver, sync it
     if (!driver.currentVehicle) {
       const Vehicle = require('../models/Vehicle');
       const linkedVehicle = await Vehicle.findOne({ currentDriver: driver._id });
       if (linkedVehicle) {
-        await Driver.findByIdAndUpdate(driver._id, { $set: { currentVehicle: linkedVehicle._id } });
+        await Driver.findByIdAndUpdate(driver._id, {
+          $set: { currentVehicle: linkedVehicle._id, currentVehicleRegNo: linkedVehicle.registrationNumber || null },
+        });
         driver = await Driver.findById(req.params.id).populate('currentVehicle', 'registrationNumber vehicleType make model currentLocation assignedPlant plant');
       }
     }
 
-    // Calculate actual trips and kms from non-cancelled trips
     const driverIdStr = String(driver._id || driver.id || req.params.id).trim();
+    const [tripHeaders, ledgerHeaders] = await Promise.all([
+      Trip.getMonthHeaders(driver.activeTripMonths?.length ? driver.activeTripMonths : null),
+      DriverLedgerEntry.getMonthHeaders(driver.activeLedgerMonths?.length ? driver.activeLedgerMonths : null),
+    ]);
+
     let actualTotalTrips = 0;
     let actualTotalKms = 0;
-    try {
-      const allTrips = await Trip.find({ status: { $ne: 'cancelled' } });
-      const driverTrips = (allTrips || []).filter(t => {
-        const dId = String(t.driver?._id || t.driver?.id || t.driver || '').trim();
-        return dId === driverIdStr;
-      });
-      actualTotalTrips = driverTrips.length;
-      actualTotalKms = driverTrips.reduce((sum, t) => sum + (Number(t.actualKm) || Number(t.distanceKm) || 0), 0);
-    } catch (tripErr) {
-      console.warn('Trip calculation error in getDriver:', tripErr.message);
-    }
+    tripHeaders.forEach((th) => {
+      const dStat = th.stats?.byDriver?.[driverIdStr];
+      if (dStat) {
+        actualTotalTrips += Number(dStat.tripCount) || 0;
+        actualTotalKms += Number(dStat.totalKm) || 0;
+      }
+    });
 
-    // Calculate outstanding ledger balance
-    const DriverLedgerEntry = require('../models/DriverLedgerEntry');
     let outstandingBalance = 0;
-    try {
-      const allLedgerEntries = await DriverLedgerEntry.find({});
-      (allLedgerEntries || []).forEach(e => {
-        const dId = String(e.driver?._id || e.driver?.id || e.driver || '').trim();
-        if (dId === driverIdStr) {
-          const amt = Number(e.amount) || 0;
-          if (e.type === 'credit') {
-            outstandingBalance += amt;
-          } else {
-            outstandingBalance -= amt;
-          }
-        }
-      });
-    } catch (ledgErr) {
-      console.warn('Ledger balance calculation error in getDriver:', ledgErr.message);
-    }
+    ledgerHeaders.forEach((lh) => {
+      const dTot = lh.driverTotals?.[driverIdStr];
+      if (dTot) {
+        outstandingBalance += (Number(dTot.totalCredits) || 0) - (Number(dTot.totalDebits) || 0);
+      }
+    });
 
     const driverObj = driver.toObject();
-    const resolvedPlant = driver.assignedPlant || 
-      driver.currentVehicle?.currentLocation || 
-      driver.currentVehicle?.plant || 
+    driverObj.assignedPlant =
+      driver.assignedPlant ||
+      driver.currentVehicle?.currentLocation ||
+      driver.currentVehicle?.plant ||
       '';
-    driverObj.assignedPlant = resolvedPlant;
     driverObj.totalTrips = actualTotalTrips;
     driverObj.totalKms = actualTotalKms;
     driverObj.outstandingBalance = outstandingBalance;
 
-    // Self-healing database write (if out of sync)
-    if (driver.totalTrips !== actualTotalTrips || driver.totalKms !== actualTotalKms) {
-      await Driver.findByIdAndUpdate(driver._id, { $set: { totalTrips: actualTotalTrips, totalKms: actualTotalKms } });
+    if (driver.totalTrips !== actualTotalTrips || driver.totalKms !== actualTotalKms || driver.outstandingBalance !== outstandingBalance) {
+      await Driver.findByIdAndUpdate(driver._id, {
+        $set: { totalTrips: actualTotalTrips, totalKms: actualTotalKms, outstandingBalance },
+      });
     }
 
     res.status(200).json({ success: true, data: driverObj });
@@ -126,6 +107,7 @@ exports.createDriver = async (req, res, next) => {
   try {
     req.body.createdBy = req.user.id;
     const driver = await Driver.create(req.body);
+    await refreshDashboardSummary();
     res.status(201).json({ success: true, message: 'Driver added.', data: driver });
   } catch (err) { next(err); }
 };
@@ -142,6 +124,7 @@ exports.deleteDriver = async (req, res, next) => {
   try {
     const driver = await Driver.findByIdAndDelete(req.params.id);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver not found.' });
+    await refreshDashboardSummary();
     res.status(200).json({ success: true, message: 'Driver deleted successfully.' });
   } catch (err) { next(err); }
 };
@@ -207,6 +190,8 @@ exports.getDriverEarnings = async (req, res, next) => {
       match.actualArrival = {};
       if (from) match.actualArrival.$gte = new Date(from);
       if (to) match.actualArrival.$lte = new Date(to);
+    } else if (Array.isArray(driver.activeTripMonths) && driver.activeTripMonths.length > 0) {
+      match._monthKeys = driver.activeTripMonths;
     }
 
     const now = new Date();

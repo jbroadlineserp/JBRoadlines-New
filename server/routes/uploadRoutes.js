@@ -34,7 +34,7 @@ router.post('/single/:folder/:subfolder?', (req, res, next) => {
 
     // Make file publicly accessible
     await fileRef.makePublic();
-    const bucketName = process.env.FIREBASE_STORAGE_BUCKET || 'jbroadlines.firebasestorage.app';
+    const bucketName = process.env.FIREBASE_STORAGE_BUCKET || 'jb-roadlines.firebasestorage.app';
     const fileUrl = `https://storage.googleapis.com/${bucketName}/${storagePath}`;
     res.status(200).json({
       success: true,
@@ -58,7 +58,7 @@ router.post('/multiple/:folder/:subfolder?', (req, res, next) => {
 
   try {
     const files = [];
-    const bucketName = process.env.FIREBASE_STORAGE_BUCKET || 'jbroadlines.firebasestorage.app';
+    const bucketName = process.env.FIREBASE_STORAGE_BUCKET || 'jb-roadlines.firebasestorage.app';
     for (const f of req.files) {
       const ext = path.extname(f.originalname).toLowerCase();
       const filename = `${uuidv4()}${ext}`;

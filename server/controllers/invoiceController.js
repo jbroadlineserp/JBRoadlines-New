@@ -13,6 +13,17 @@ const {
 } = require('../utils/gstCalculator');
 const { buildQuery } = require('../utils/queryBuilder');
 const { streamInvoicePDF } = require('../utils/pdfGenerator');
+const { getMonthKey } = require('../models/firestoreQueryUtils');
+const {
+  checkDuplicateInvoiceNumber,
+  registerInvoiceNumber,
+  unregisterInvoiceNumber,
+  syncOutstandingInvoice,
+  removeOutstandingInvoice,
+  refreshDashboardSummary,
+  getSummaryDoc,
+  trackCustomerMonth,
+} = require('../utils/summaryManager');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // @desc    Get all invoices
@@ -171,10 +182,10 @@ exports.createInvoice = async (req, res, next) => {
     const grandTotal = parseFloat((subTotal + totalGst).toFixed(2));
     const roundOff = 0;
 
-    // ── Prevent duplicate invoice numbers ─────────────────────────────────────
+    // ── Prevent duplicate invoice numbers via recordIndex ─────────────────────
     if (rest.invoiceNumber && String(rest.invoiceNumber).trim() !== '') {
-      const duplicate = await Invoice.findOne({ invoiceNumber: String(rest.invoiceNumber).trim() });
-      if (duplicate) {
+      const existingInv = await checkDuplicateInvoiceNumber(rest.invoiceNumber);
+      if (existingInv) {
         return res.status(400).json({
           success: false,
           message: `Invoice number '${rest.invoiceNumber}' is already used. Please use a different invoice number.`,
@@ -185,6 +196,7 @@ exports.createInvoice = async (req, res, next) => {
     const invoice = await Invoice.create({
       ...rest,
       customer: customerId || null,
+      customerName: customer?.companyName || rest.recipientDetails?.name || null,
       supplyType: supplyType || 'intrastate',
       lineItems: processedItems,
       trips: trips || [],
@@ -238,10 +250,12 @@ exports.createInvoice = async (req, res, next) => {
       await Customer.findByIdAndUpdate(customerId, {
         $inc: { outstandingBalance: grandTotal, totalBusiness: grandTotal },
       });
+      await trackCustomerMonth(customerId, 'activeInvoiceMonths', invoice.invoiceDate || invoice.createdAt);
     }
 
-    // NOTE: Invoice generation does NOT automatically create a General Ledger entry.
-    // Only manually posted journal/ledger entries appear in the General Ledger.
+    await registerInvoiceNumber(invoice.invoiceNumber, getMonthKey(invoice.invoiceDate || invoice.createdAt, true), invoice._id);
+    await syncOutstandingInvoice(invoice);
+    await refreshDashboardSummary();
 
     res.status(201).json({ success: true, message: 'Invoice created.', data: invoice });
   } catch (err) {
@@ -273,11 +287,14 @@ exports.recordPayment = async (req, res, next) => {
         : invoice.status;
 
     await invoice.save();
+    await syncOutstandingInvoice(invoice);
 
     // ── Update customer outstanding ────────────────────────────────────────────
-    await Customer.findByIdAndUpdate(invoice.customer, {
-      $inc: { outstandingBalance: -amount },
-    });
+    if (invoice.customer) {
+      await Customer.findByIdAndUpdate(invoice.customer, {
+        $inc: { outstandingBalance: -amount },
+      });
+    }
 
     // ── Create ledger entry ────────────────────────────────────────────────────
     await LedgerEntry.create({
@@ -292,10 +309,14 @@ exports.recordPayment = async (req, res, next) => {
       referenceId: invoice._id,
       referenceNumber: invoice.invoiceNumber,
       party: invoice.customer || null,
+      partyName: invoice.customerName || invoice.recipientDetails?.name || null,
       paymentMode: mode || 'bank_transfer',
       transactionDate: paymentDate ? new Date(paymentDate).toISOString() : new Date().toISOString(),
       createdBy: req.user.id,
+      createdByName: req.user.name || null,
     });
+
+    await refreshDashboardSummary();
 
     res.status(200).json({ success: true, message: 'Payment recorded.', data: invoice });
   } catch (err) {
@@ -376,6 +397,7 @@ exports.generateInvoiceFromTrip = async (req, res, next) => {
 
     const invoice = await Invoice.create({
       customer: customer._id,
+      customerName: customer.companyName || null,
       trip: trip._id,
       invoiceType: req.body.invoiceType || 'tax_invoice',
       supplyType: gstResult.supplyType,
@@ -422,6 +444,10 @@ exports.generateInvoiceFromTrip = async (req, res, next) => {
         $inc: { outstandingBalance: gstResult.totalAmount, totalBusiness: gstResult.totalAmount },
       });
     }
+    await trackCustomerMonth(customer._id, 'activeInvoiceMonths', invoice.invoiceDate || invoice.createdAt);
+    await registerInvoiceNumber(invoice.invoiceNumber, getMonthKey(invoice.invoiceDate || invoice.createdAt, true), invoice._id);
+    await syncOutstandingInvoice(invoice);
+    await refreshDashboardSummary();
 
     // NOTE: Invoice generation does NOT automatically create a General Ledger entry.
     // Only manually posted journal/ledger entries appear in the General Ledger.
@@ -464,8 +490,9 @@ exports.updateInvoiceStatus = async (req, res, next) => {
 
     // ── If marked as paid, auto-record full payment ────────────────────────────
     if (status === 'paid' && invoice.balanceDue > 0) {
+      const settledAmount = invoice.balanceDue;
       invoice.payments.push({
-        amount: invoice.balanceDue,
+        amount: settledAmount,
         paymentDate: new Date(),
         mode: 'bank_transfer',
         notes: 'Auto-settled on status change',
@@ -474,12 +501,16 @@ exports.updateInvoiceStatus = async (req, res, next) => {
       invoice.balanceDue = 0;
 
       // Update customer outstanding
-      await Customer.findByIdAndUpdate(invoice.customer, {
-        $inc: { outstandingBalance: -invoice.balanceDue },
-      });
+      if (invoice.customer) {
+        await Customer.findByIdAndUpdate(invoice.customer, {
+          $inc: { outstandingBalance: -settledAmount },
+        });
+      }
     }
 
     await invoice.save();
+    await syncOutstandingInvoice(invoice);
+    await refreshDashboardSummary();
 
     res.status(200).json({
       success: true,
@@ -499,26 +530,28 @@ exports.updateInvoiceStatus = async (req, res, next) => {
 exports.getOutstandingInvoices = async (req, res, next) => {
   try {
     const now = new Date();
-
-    const [outstanding, overdue] = await Promise.all([
-      Invoice.find({
-        status: { $in: ['sent', 'partially_paid', 'overdue'] },
-      })
-        .populate('customer', 'companyName contactPerson phone gstin')
-        .populate('trip', 'tripNumber')
-        .sort({ dueDate: 1 }),
-
-      Invoice.find({
-        status: { $in: ['sent', 'partially_paid', 'overdue'] },
-        dueDate: { $lt: now },
-      })
-        .populate('customer', 'companyName contactPerson phone')
-        .populate('trip', 'tripNumber')
-        .sort({ dueDate: 1 }),
+    const [outstandingDoc, allCustomers] = await Promise.all([
+      getSummaryDoc('outstandingInvoices', { totalOutstanding: 0, count: 0, invoices: {} }),
+      Customer.find({}),
     ]);
 
-    const totalOutstanding = outstanding.reduce((sum, inv) => sum + inv.balanceDue, 0);
-    const totalOverdue = overdue.reduce((sum, inv) => sum + inv.balanceDue, 0);
+    const custMap = new Map(allCustomers.map((c) => [String(c._id || c.id), c]));
+    const outstanding = Object.values(outstandingDoc.invoices || {})
+      .map((inv) => {
+        const cust = inv.customer ? custMap.get(String(inv.customer)) : null;
+        return {
+          ...inv,
+          _id: inv.id,
+          customer: cust
+            ? { _id: cust._id, companyName: cust.companyName, contactPerson: cust.contactPerson, phone: cust.phone, gstin: cust.gstin }
+            : (inv.customerName ? { companyName: inv.customerName } : inv.customer),
+        };
+      })
+      .sort((a, b) => new Date(a.dueDate || 0) - new Date(b.dueDate || 0));
+
+    const overdue = outstanding.filter((inv) => inv.dueDate && new Date(inv.dueDate) < now);
+    const totalOutstanding = outstanding.reduce((sum, inv) => sum + (Number(inv.balanceDue) || 0), 0);
+    const totalOverdue = overdue.reduce((sum, inv) => sum + (Number(inv.balanceDue) || 0), 0);
 
     res.status(200).json({
       success: true,
@@ -781,6 +814,7 @@ exports.bulkGenerateInvoices = async (req, res, next) => {
       // Create Invoice
       const invoice = await Invoice.create({
         customer: customer._id,
+        customerName: customer.companyName || null,
         invoiceType: 'tax_invoice',
         description: defaultDescription,
         supplyType,
@@ -825,6 +859,9 @@ exports.bulkGenerateInvoices = async (req, res, next) => {
       await Customer.findByIdAndUpdate(customer._id, {
         $inc: { outstandingBalance: grandTotal, totalBusiness: grandTotal },
       });
+      await trackCustomerMonth(customer._id, 'activeInvoiceMonths', invoice.invoiceDate || invoice.createdAt);
+      await registerInvoiceNumber(invoice.invoiceNumber, getMonthKey(invoice.invoiceDate || invoice.createdAt, true), invoice._id);
+      await syncOutstandingInvoice(invoice);
 
       // NOTE: Invoice generation does NOT automatically create a General Ledger entry.
       // Only manually posted journal/ledger entries appear in the General Ledger.
@@ -836,6 +873,8 @@ exports.bulkGenerateInvoices = async (req, res, next) => {
         grandTotal
       });
     }
+
+    if (generatedInvoices.length > 0) await refreshDashboardSummary();
 
     res.status(201).json({
       success: true,
@@ -883,6 +922,9 @@ exports.deleteInvoice = async (req, res, next) => {
 
     // 4. Delete the invoice document
     await Invoice.findByIdAndDelete(invoice._id);
+    if (invoice.invoiceNumber) await unregisterInvoiceNumber(invoice.invoiceNumber);
+    await removeOutstandingInvoice(invoice._id);
+    await refreshDashboardSummary();
 
     res.status(200).json({ success: true, message: 'Invoice deleted successfully.' });
   } catch (err) {

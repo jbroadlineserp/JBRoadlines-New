@@ -85,7 +85,7 @@ export default function UsersPage() {
                           <FaShieldAlt style={{ color: 'var(--color-brand)' }} size={12} />
                           <select
                             className="form-select"
-                            style={{ width: '140px', padding: '4px 8px', fontSize: '0.8rem' }}
+                            style={{ width: '150px', padding: '6px 32px 6px 10px', fontSize: '0.8rem' }}
                             value={u.role}
                             onChange={(e) => handleRoleChange(u._id, e.target.value)}
                           >

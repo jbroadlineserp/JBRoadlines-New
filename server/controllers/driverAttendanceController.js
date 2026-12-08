@@ -1,6 +1,5 @@
 const DriverAttendance = require('../models/DriverAttendance');
 const Driver = require('../models/Driver');
-const mongoose = require('mongoose');
 
 // Helper to normalize date to UTC midnight
 const getMidnightDate = (dateVal) => {
@@ -14,28 +13,26 @@ const getMidnightDate = (dateVal) => {
 // @access  Private
 exports.markDailyAttendance = async (req, res, next) => {
   try {
-    const { date, attendanceList } = req.body; // attendanceList: [{ driverId, status: 'present'/'absent' }]
+    const { date, attendanceList } = req.body; // attendanceList: [{ driverId, status }]
     if (!date || !attendanceList || !Array.isArray(attendanceList)) {
       return res.status(400).json({ success: false, message: 'Date and attendanceList are required.' });
     }
 
     const targetDate = getMidnightDate(date);
+    const allDrivers = await Driver.find({});
+    const driverNameMap = new Map(allDrivers.map((d) => [String(d._id || d.id), d.name]));
 
-    await Promise.all(attendanceList.map(async (item) => {
-      const existing = await DriverAttendance.findOne({ driver: item.driverId, date: targetDate });
-      if (existing) {
-        await DriverAttendance.findByIdAndUpdate(existing._id, {
-          $set: { status: item.status, markedBy: req.user.id },
-        });
-      } else {
-        await DriverAttendance.create({
-          driver: item.driverId,
-          date: targetDate,
-          status: item.status,
-          markedBy: req.user.id,
-        });
-      }
+    const enriched = attendanceList.map((item) => ({
+      ...item,
+      driverName: driverNameMap.get(String(item.driverId)) || null,
     }));
+
+    await DriverAttendance.upsertDayAttendanceBatch(
+      targetDate,
+      enriched,
+      req.user.id,
+      req.user.name || null
+    );
 
     res.status(200).json({ success: true, message: 'Attendance recorded successfully.' });
   } catch (err) {
@@ -61,6 +58,9 @@ exports.getAttendance = async (req, res, next) => {
       filter.date = {};
       if (from) filter.date.$gte = getMidnightDate(from);
       if (to) filter.date.$lte = getMidnightDate(to);
+    } else {
+      // Default to today to prevent scanning all historical months
+      filter.date = getMidnightDate(new Date());
     }
 
     const records = await DriverAttendance.find(filter)
@@ -74,55 +74,32 @@ exports.getAttendance = async (req, res, next) => {
   }
 };
 
-// @desc    Get monthly summary (working days) for all active drivers
+// @desc    Get monthly summary (working days) for all active drivers (1 monthly summary read + 1 driver shard read)
 // @route   GET /api/v1/driver-attendance/summary
 // @access  Private
 exports.getMonthlySummary = async (req, res, next) => {
   try {
-    const month = parseInt(req.query.month) || new Date().getMonth() + 1; // 1-12
-    const year = parseInt(req.query.year) || new Date().getFullYear();
+    const month = parseInt(req.query.month, 10) || new Date().getMonth() + 1;
+    const year = parseInt(req.query.year, 10) || new Date().getFullYear();
 
-    const startDate = new Date(Date.UTC(year, month - 1, 1));
-    const endDate = new Date(Date.UTC(year, month, 1));
-
-    const allDrivers = await Driver.find({})
-      .select('name employeeId phone status documents assignedPlant currentVehicle isActive')
-      .populate('currentVehicle', 'currentLocation assignedPlant plant');
-
-    const drivers = (allDrivers || []).filter(d => d.isActive !== false);
-
-    // Aggregate total days present and absent in the month
-    const stats = await DriverAttendance.aggregate([
-      {
-        $match: {
-          date: { $gte: startDate, $lt: endDate },
-        },
-      },
-      {
-        $group: {
-          _id: { driver: '$driver', status: '$status' },
-          count: { $sum: 1 },
-        },
-      },
+    const [allDrivers, monthDoc] = await Promise.all([
+      Driver.find({})
+        .select('name employeeId phone status documents assignedPlant currentVehicle isActive')
+        .populate('currentVehicle', 'currentLocation assignedPlant plant'),
+      DriverAttendance.getMonthlySummaryDoc(month, year),
     ]);
 
-    const statsMap = {};
-    stats.forEach((stat) => {
-      const dId = stat._id?.driver ? stat._id.driver.toString() : '';
-      if (!dId) return;
-      if (!statsMap[dId]) {
-        statsMap[dId] = { present: 0, absent: 0, half_day: 0, paid_leave: 0 };
-      }
-      statsMap[dId][stat._id.status] = stat.count;
-    });
+    const drivers = (allDrivers || []).filter((d) => d.isActive !== false);
+    const statsMap = monthDoc?.summary || {};
 
     const summary = drivers.map((d) => {
-      const dId = d._id.toString();
-      const driverStats = statsMap[dId] || { present: 0, absent: 0, half_day: 0, paid_leave: 0 };
-      const resolvedPlant = d.assignedPlant || 
-        d.currentVehicle?.currentLocation || 
-        d.currentVehicle?.plant || 
-        d.currentVehicle?.assignedPlant || 
+      const dId = String(d._id || d.id);
+      const driverStats = statsMap[dId] || { present: 0, absent: 0, half_day: 0, paid_leave: 0, totalWorkingDays: 0 };
+      const resolvedPlant =
+        d.assignedPlant ||
+        d.currentVehicle?.currentLocation ||
+        d.currentVehicle?.plant ||
+        d.currentVehicle?.assignedPlant ||
         '';
 
       return {
@@ -133,11 +110,14 @@ exports.getMonthlySummary = async (req, res, next) => {
         status: d.status,
         documents: d.documents,
         assignedPlant: resolvedPlant,
-        presentDays: driverStats.present,
-        absentDays: driverStats.absent,
+        presentDays: driverStats.present || 0,
+        absentDays: driverStats.absent || 0,
         halfDays: driverStats.half_day || 0,
         paidLeaveDays: driverStats.paid_leave || 0,
-        totalWorkingDays: driverStats.present + (driverStats.paid_leave || 0) + ((driverStats.half_day || 0) * 0.5),
+        totalWorkingDays:
+          driverStats.totalWorkingDays !== undefined
+            ? driverStats.totalWorkingDays
+            : (driverStats.present || 0) + (driverStats.paid_leave || 0) + (driverStats.half_day || 0) * 0.5,
       };
     });
 
@@ -152,7 +132,7 @@ exports.getMonthlySummary = async (req, res, next) => {
 // @access  Private
 exports.saveMonthlyAttendance = async (req, res, next) => {
   try {
-    const { month, year, records } = req.body; // records: [{ driverId, presentDays, absentDays, halfDays }]
+    const { month, year, records } = req.body;
     if (!month || !year || !records || !Array.isArray(records)) {
       return res.status(400).json({ success: false, message: 'Month, year, and records are required.' });
     }
@@ -160,60 +140,41 @@ exports.saveMonthlyAttendance = async (req, res, next) => {
     const m = parseInt(month, 10);
     const y = parseInt(year, 10);
     const totalDaysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
-    const startDate = new Date(Date.UTC(y, m - 1, 1));
-    const endDate = new Date(Date.UTC(y, m, 1));
 
+    const allDrivers = await Driver.find({});
+    const driverNameMap = new Map(allDrivers.map((d) => [String(d._id || d.id), d.name]));
+
+    // Group updates by day so each day document is written once instead of driver × day writes
+    const byDay = new Map();
     for (const item of records) {
       const { driverId, presentDays = 0, absentDays = 0, halfDays = 0 } = item;
       if (!driverId) continue;
-
       const pDays = Math.max(0, parseInt(presentDays, 10) || 0);
       const hDays = Math.max(0, parseInt(halfDays, 10) || 0);
-      const aDays = Math.max(0, parseInt(absentDays, 10) || 0);
 
-      // Fetch existing records for this driver in this month to avoid duplicates
-      const existingRecords = await DriverAttendance.find({
-        driver: driverId,
-        date: { $gte: startDate, $lt: endDate }
-      });
-      const existingDateMap = new Map();
-      existingRecords.forEach(r => {
-        const dObj = new Date(r.date);
-        const dayNum = dObj.getUTCDate();
-        existingDateMap.set(dayNum, r);
-      });
-
-      // Distribute statuses across the days of the month
-      const dayStatuses = [];
       for (let day = 1; day <= totalDaysInMonth; day++) {
-        if (day <= pDays) {
-          dayStatuses.push({ day, status: 'present' });
-        } else if (day <= pDays + hDays) {
-          dayStatuses.push({ day, status: 'half_day' });
-        } else if (day <= pDays + hDays + aDays) {
-          dayStatuses.push({ day, status: 'absent' });
-        } else {
-          dayStatuses.push({ day, status: 'absent' });
-        }
-      }
+        let status = 'absent';
+        if (day <= pDays) status = 'present';
+        else if (day <= pDays + hDays) status = 'half_day';
 
-      // Upsert into DriverAttendance
-      for (const { day, status } of dayStatuses) {
         const dayDate = new Date(Date.UTC(y, m - 1, day));
-        const existing = existingDateMap.get(day);
-        if (existing) {
-          await DriverAttendance.findByIdAndUpdate(existing._id, {
-            $set: { status, markedBy: req.user.id }
-          });
-        } else {
-          await DriverAttendance.create({
-            driver: driverId,
-            date: dayDate,
-            status,
-            markedBy: req.user.id
-          });
-        }
+        const dayKey = dayDate.toISOString().slice(0, 10);
+        if (!byDay.has(dayKey)) byDay.set(dayKey, []);
+        byDay.get(dayKey).push({
+          driverId,
+          driverName: driverNameMap.get(String(driverId)) || null,
+          status,
+        });
       }
+    }
+
+    for (const [dayKey, dayItems] of byDay.entries()) {
+      await DriverAttendance.upsertDayAttendanceBatch(
+        new Date(`${dayKey}T00:00:00.000Z`),
+        dayItems,
+        req.user.id,
+        req.user.name || null
+      );
     }
 
     res.status(200).json({ success: true, message: 'Monthly attendance updated successfully.' });
@@ -222,20 +183,23 @@ exports.saveMonthlyAttendance = async (req, res, next) => {
   }
 };
 
-// @desc    Get status of today's driver attendance
+// @desc    Get status of today's driver attendance (1 day doc + 1 driver shard)
 // @route   GET /api/v1/driver-attendance/today-status
 // @access  Private
 exports.getTodayAttendanceStatus = async (req, res, next) => {
   try {
     const today = getMidnightDate(new Date());
-    const allDrivers = await Driver.find({});
-    const activeDrivers = (allDrivers || []).filter(d => d.isActive !== false);
-
-    const todayRecords = await DriverAttendance.find({ date: today });
-    const markedDriverIds = new Set(todayRecords.map(r => String(typeof r.driver === 'object' ? r.driver._id : r.driver)));
+    const [allDrivers, todayRecords] = await Promise.all([
+      Driver.find({}),
+      DriverAttendance.find({ date: today }),
+    ]);
+    const activeDrivers = (allDrivers || []).filter((d) => d.isActive !== false);
+    const markedDriverIds = new Set(
+      todayRecords.map((r) => String(typeof r.driver === 'object' ? r.driver._id : r.driver))
+    );
 
     const totalDrivers = activeDrivers.length;
-    const markedCount = activeDrivers.filter(d => markedDriverIds.has(String(d._id || d.id))).length;
+    const markedCount = activeDrivers.filter((d) => markedDriverIds.has(String(d._id || d.id))).length;
     const isComplete = totalDrivers > 0 && markedCount >= totalDrivers;
 
     res.status(200).json({

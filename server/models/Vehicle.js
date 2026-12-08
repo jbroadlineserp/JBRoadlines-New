@@ -1,6 +1,8 @@
 const { FirestoreModel } = require('./firestoreHelper');
 
 const Vehicle = new FirestoreModel('vehicles', {
+  mode: 'shardedMaster',
+  idPrefix: 'veh',
   virtuals: {
     insuranceDaysLeft: (doc) => {
       const expiry = doc.documents?.insurance?.expiryDate;

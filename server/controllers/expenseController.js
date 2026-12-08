@@ -1,8 +1,26 @@
 const Expense = require('../models/Expense');
 const LedgerEntry = require('../models/LedgerEntry');
 const MileageLog = require('../models/MileageLog');
+const Vehicle = require('../models/Vehicle');
+const Trip = require('../models/Trip');
+const Driver = require('../models/Driver');
 const { buildQuery } = require('../utils/queryBuilder');
 const { syncExpenseToDriverLedger } = require('../utils/driverLedgerHelper');
+const { refreshDashboardSummary } = require('../utils/summaryManager');
+
+async function enrichExpenseDenorm(payload, user) {
+  const out = { ...payload };
+  const [trip, veh, drv] = await Promise.all([
+    out.linkedTrip ? Trip.findById(out.linkedTrip) : Promise.resolve(null),
+    out.linkedVehicle ? Vehicle.findById(out.linkedVehicle) : Promise.resolve(null),
+    out.linkedDriver ? Driver.findById(out.linkedDriver) : Promise.resolve(null),
+  ]);
+  if (trip && !out.linkedTripNumber) out.linkedTripNumber = trip.tripNumber || null;
+  if (veh && !out.linkedVehicleRegNo) out.linkedVehicleRegNo = veh.registrationNumber || null;
+  if (drv && !out.linkedDriverName) out.linkedDriverName = drv.name || null;
+  if (user && !out.paidByName) out.paidByName = user.name || null;
+  return { enriched: out, veh };
+}
 
 // Auto-create a MileageLog from a fuel/diesel expense (using odometer reading or km + litres)
 const syncFuelExpenseToMileage = async (expense, userId) => {
@@ -22,19 +40,29 @@ const syncFuelExpenseToMileage = async (expense, userId) => {
     ? Number(expense.endOdometer)
     : ((expense.odometer !== undefined && expense.odometer !== '') ? Number(expense.odometer) : undefined);
 
-  // If current odometer is provided without a start odometer, auto-lookup the vehicle's last recorded odometer
+  // If current odometer is provided without a start odometer, auto-lookup from vehicle.latestOdometer first (0 MileageLog reads!)
+  let vehicleObj = null;
+  try {
+    vehicleObj = await Vehicle.findById(vehicleId);
+  } catch (_) {}
+
   if (endOdo !== undefined && !isNaN(endOdo) && (startOdo === undefined || isNaN(startOdo))) {
-    try {
-      const prevLogs = await MileageLog.find({ vehicle: vehicleId })
-        .sort({ date: -1, createdAt: -1 });
-      if (prevLogs && prevLogs.length > 0) {
-        const lastWithOdo = prevLogs.find(p => p.endOdometer !== undefined || p.startOdometer !== undefined);
-        if (lastWithOdo) {
-          startOdo = Number(lastWithOdo.endOdometer) || Number(lastWithOdo.startOdometer);
+    if (vehicleObj && vehicleObj.latestOdometer && Number(vehicleObj.latestOdometer) > 0) {
+      startOdo = Number(vehicleObj.latestOdometer);
+    } else {
+      try {
+        const prevLogs = await MileageLog.find({ vehicle: vehicleId })
+          .sort({ date: -1, createdAt: -1 })
+          .limit(5);
+        if (prevLogs && prevLogs.length > 0) {
+          const lastWithOdo = prevLogs.find((p) => p.endOdometer !== undefined || p.startOdometer !== undefined);
+          if (lastWithOdo) {
+            startOdo = Number(lastWithOdo.endOdometer) || Number(lastWithOdo.startOdometer);
+          }
         }
+      } catch (lookupErr) {
+        console.warn('Odometer auto-lookup failed:', lookupErr.message);
       }
-    } catch (lookupErr) {
-      console.warn('Odometer auto-lookup failed:', lookupErr.message);
     }
   }
 
@@ -51,11 +79,14 @@ const syncFuelExpenseToMileage = async (expense, userId) => {
   const amount = Number(expense.totalAmount || expense.amount || 0);
   const costPerLitre = fuel > 0 && amount > 0 ? Number((amount / fuel).toFixed(2)) : 0;
 
+  const logDate = expense.expenseDate
+    ? new Date(expense.expenseDate).toISOString().split('T')[0]
+    : new Date().toISOString().split('T')[0];
+
   await MileageLog.create({
     vehicle: vehicleId,
-    date: expense.expenseDate
-      ? new Date(expense.expenseDate).toISOString().split('T')[0]
-      : new Date().toISOString().split('T')[0],
+    vehicleRegNo: vehicleObj?.registrationNumber || expense.linkedVehicleRegNo || null,
+    date: logDate,
     fuelLitres: fuel,
     kmTravelled: km,
     averageKmPerLitre,
@@ -69,6 +100,22 @@ const syncFuelExpenseToMileage = async (expense, userId) => {
     createdBy: userId,
     createdAt: new Date().toISOString(),
   });
+
+  // Keep vehicle.latestOdometer and fuelStats pre-aggregated
+  if (vehicleObj) {
+    const prevStats = vehicleObj.fuelStats || { totalKm: 0, totalFuelLitres: 0, avgMileage: 0, lastLogDate: null };
+    const newKm = (Number(prevStats.totalKm) || 0) + km;
+    const newFuel = (Number(prevStats.totalFuelLitres) || 0) + fuel;
+    await Vehicle.findByIdAndUpdate(vehicleId, {
+      latestOdometer: endOdo !== undefined && !isNaN(endOdo) ? endOdo : vehicleObj.latestOdometer,
+      fuelStats: {
+        totalKm: Number(newKm.toFixed(1)),
+        totalFuelLitres: Number(newFuel.toFixed(1)),
+        avgMileage: newFuel > 0 ? Number((newKm / newFuel).toFixed(2)) : 0,
+        lastLogDate: logDate,
+      },
+    });
+  }
 };
 
 const mapAccountToCategory = (account = '', description = '') => {
@@ -175,19 +222,29 @@ exports.getExpenses = async (req, res, next) => {
       }
     });
 
-    // 1. Fetch from Expense collection
-    const expensesFromDB = await Expense.find(rawQuery)
+    // 1. Fetch from Expense collection (bounded by limit when no date filter)
+    const expQuery = Expense.find(rawQuery)
       .populate('linkedTrip', 'tripNumber')
       .populate('linkedVehicle', 'registrationNumber')
       .populate('linkedDriver', 'name')
-      .populate('paidBy', 'name');
+      .populate('paidBy', 'name')
+      .sort({ expenseDate: -1 });
+    if (!rawQuery.expenseDate && !requestedCategory && !requestedPaymentMode && !requestedVehicle && !searchTerm) {
+      expQuery.limit(limit + skip);
+    }
+    const expensesFromDB = await expQuery;
 
-    // 2. Fetch from LedgerEntry collection
+    // 2. Fetch from LedgerEntry collection (bounded)
     let ledgerEntries = [];
     try {
-      ledgerEntries = await LedgerEntry.find({})
+      const ledFilter = {};
+      if (rawQuery.expenseDate) ledFilter.transactionDate = rawQuery.expenseDate;
+      const ledQuery = LedgerEntry.find(ledFilter)
         .populate('party', 'companyName')
-        .populate('createdBy', 'name');
+        .populate('createdBy', 'name')
+        .sort({ transactionDate: -1 });
+      if (!ledFilter.transactionDate) ledQuery.limit(limit + skip);
+      ledgerEntries = await ledQuery;
     } catch (lErr) {
       console.warn('Could not fetch ledger entries for expense merge:', lErr.message);
     }
@@ -303,7 +360,8 @@ exports.createExpense = async (req, res, next) => {
   try {
     req.body.createdBy = req.user.id;
     if (!req.body.paidBy) req.body.paidBy = req.user.id;
-    const expense = await Expense.create(req.body);
+    const { enriched } = await enrichExpenseDenorm(req.body, req.user);
+    const expense = await Expense.create(enriched);
 
     // ── Auto-create ledger entry ───────────────────────────────────────────────
     // Fuel/Diesel category and CCMS payment mode should NOT be added to the general ledger
@@ -315,24 +373,26 @@ exports.createExpense = async (req, res, next) => {
         debitAccount: expense.category.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
         creditAccount: isCash ? 'Cash' : 'Bank',
         amount: expense.totalAmount,
-        debitAmt: isCash ? 0 : expense.totalAmount, // Cash expense is track record only - not deducted from balance
+        debitAmt: isCash ? 0 : expense.totalAmount,
         creditAmt: 0,
         description: expense.description || `${expense.category} expense`,
         referenceType: 'Expense',
         referenceId: expense._id,
         referenceNumber: expense.expenseNumber,
         paymentMode: expense.paymentMode,
+        linkedVehicle: expense.linkedVehicle || null,
+        linkedDriver: expense.linkedDriver || null,
+        vehicleNumber: expense.linkedVehicleRegNo || null,
         transactionDate: expense.expenseDate,
         createdBy: req.user.id,
+        createdByName: req.user.name || null,
         isCashExpense: isCash,
       });
     }
 
-    // Sync to driver ledger if relevant
     await syncExpenseToDriverLedger(expense, 'create', req.user.id);
-
-    // Auto-create MileageLog for fuel/diesel entries with vehicle + litres + km
     await syncFuelExpenseToMileage(expense, req.user.id);
+    await refreshDashboardSummary();
 
     res.status(201).json({ success: true, message: 'Expense recorded.', data: expense });
   } catch (err) { next(err); }
@@ -369,6 +429,7 @@ exports.updateExpense = async (req, res, next) => {
         await syncFuelExpenseToMileage(updated, req.user.id);
       } catch (mErr) { console.warn('MileageLog sync on update failed:', mErr.message); }
 
+      await refreshDashboardSummary();
       return res.status(200).json({ success: true, message: 'Expense updated.', data: updated });
     }
 
@@ -405,6 +466,7 @@ exports.deleteExpense = async (req, res, next) => {
       try { await MileageLog.deleteMany({ source: 'expense', sourceId: String(expense._id) }); } catch {}
       // Sync to driver ledger (deletes entry if linked)
       await syncExpenseToDriverLedger(expense, 'delete');
+      await refreshDashboardSummary();
       return res.status(200).json({ success: true, message: 'Expense deleted successfully.' });
     }
 
@@ -444,6 +506,8 @@ exports.bulkDeleteExpenses = async (req, res, next) => {
       }
     }
 
+    if (deletedCount > 0) await refreshDashboardSummary();
+
     res.status(200).json({
       success: true,
       message: `${deletedCount} expense${deletedCount === 1 ? '' : 's'} deleted successfully.`,
@@ -455,12 +519,24 @@ exports.bulkDeleteExpenses = async (req, res, next) => {
 exports.getExpenseSummary = async (req, res, next) => {
   try {
     const { from, to } = req.query;
-    const match = {};
-    if (from || to) {
-      match.expenseDate = {};
-      if (from) match.expenseDate.$gte = new Date(from);
-      if (to) match.expenseDate.$lte = new Date(to);
+    if (!from && !to) {
+      // Read ONLY monthly parent headers (1 read per month, 0 chunk reads!)
+      const headers = await Expense.getMonthHeaders();
+      const catTotals = {};
+      for (const h of headers) {
+        for (const [cat, val] of Object.entries(h.categoryTotals || {})) {
+          catTotals[cat] = (catTotals[cat] || 0) + (Number(val) || 0);
+        }
+      }
+      const summary = Object.entries(catTotals)
+        .map(([_id, total]) => ({ _id, total, count: 1 }))
+        .sort((a, b) => b.total - a.total);
+      return res.status(200).json({ success: true, data: summary });
     }
+
+    const match = { expenseDate: {} };
+    if (from) match.expenseDate.$gte = new Date(from);
+    if (to) match.expenseDate.$lte = new Date(to);
     const summary = await Expense.aggregate([
       { $match: match },
       { $group: { _id: '$category', total: { $sum: '$totalAmount' }, count: { $sum: 1 } } },

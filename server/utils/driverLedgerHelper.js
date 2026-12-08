@@ -1,4 +1,5 @@
 const DriverLedgerEntry = require('../models/DriverLedgerEntry');
+const { trackDriverMonth } = require('./summaryManager');
 
 const CATEGORY_MAP = {
   'loading_charges': 'loading_charges',
@@ -58,6 +59,7 @@ exports.syncExpenseToDriverLedger = async (expense, action, createdById) => {
 
     const payload = {
       driver: expense.linkedDriver,
+      driverName: expense.linkedDriverName || null,
       transactionDate: parseHelperDate(expense.expenseDate || expense.createdAt),
       entryType,
       amount: expense.totalAmount || expense.amount,
@@ -77,6 +79,7 @@ exports.syncExpenseToDriverLedger = async (expense, action, createdById) => {
     } else {
       await DriverLedgerEntry.create(payload);
     }
+    await trackDriverMonth(expense.linkedDriver, 'activeLedgerMonths', payload.transactionDate);
   } catch (err) {
     console.error('Error syncing expense to driver ledger:', err);
   }
@@ -112,6 +115,7 @@ exports.syncTripExpenseToDriverLedger = async (trip, expenseItem, action, create
 
     const payload = {
       driver: driverId,
+      driverName: trip.driverName || null,
       transactionDate: parseHelperDate(expenseItem.paidAt || trip.scheduledDeparture || trip.createdAt),
       entryType,
       amount: expenseItem.amount,
@@ -131,6 +135,7 @@ exports.syncTripExpenseToDriverLedger = async (trip, expenseItem, action, create
     } else {
       await DriverLedgerEntry.create(payload);
     }
+    await trackDriverMonth(driverId, 'activeLedgerMonths', payload.transactionDate);
   } catch (err) {
     console.error('Error syncing trip expense to driver ledger:', err);
   }

@@ -1,6 +1,7 @@
 const VehicleMaintenance = require('../models/VehicleMaintenance');
 const Vehicle = require('../models/Vehicle');
 const { buildQuery } = require('../utils/queryBuilder');
+const { getSummaryDoc, refreshMaintenanceAlerts } = require('../utils/summaryManager');
 
 // @desc    Get all maintenance records
 // @route   GET /api/v1/vehicle-maintenance
@@ -10,20 +11,14 @@ exports.getMaintenanceRecords = async (req, res, next) => {
     const targetVehicleId = req.query.vehicleId || req.query.vehicle;
     const cleanParams = {};
 
-    if (targetVehicleId) {
-      cleanParams.vehicle = targetVehicleId;
-    }
+    if (targetVehicleId) cleanParams.vehicle = targetVehicleId;
     if (req.query.page) cleanParams.page = req.query.page;
     if (req.query.limit) cleanParams.limit = req.query.limit;
     if (req.query.sort) cleanParams.sort = req.query.sort;
 
     const { query, pagination } = buildQuery(cleanParams, VehicleMaintenance);
 
-    const filter = {};
-    if (targetVehicleId) {
-      filter.vehicle = targetVehicleId;
-    }
-
+    const filter = targetVehicleId ? { vehicle: targetVehicleId } : {};
     const total = await VehicleMaintenance.countDocuments(filter);
     pagination.total = total;
     pagination.pages = Math.ceil(total / pagination.limit);
@@ -77,21 +72,24 @@ exports.createMaintenance = async (req, res, next) => {
 
     const record = await VehicleMaintenance.create({
       vehicle,
+      vehicleRegNo: vehicleObj.registrationNumber || '',
       maintenanceType,
       serviceDate,
       nextDueDate,
       remarks,
       attachment,
       createdBy: req.user.id,
+      createdByName: req.user.name || '',
     });
 
-    // Update vehicle's service dates if this is the newest service
     if (!vehicleObj.lastServiceDate || new Date(serviceDate) >= new Date(vehicleObj.lastServiceDate)) {
-      vehicleObj.lastServiceDate = serviceDate;
-      vehicleObj.nextServiceDue = nextDueDate;
-      await vehicleObj.save();
+      await Vehicle.findByIdAndUpdate(vehicle, {
+        lastServiceDate: serviceDate,
+        nextServiceDue: nextDueDate,
+      });
     }
 
+    await refreshMaintenanceAlerts();
     res.status(201).json({ success: true, message: 'Maintenance record created.', data: record });
   } catch (err) {
     next(err);
@@ -111,13 +109,12 @@ exports.updateMaintenance = async (req, res, next) => {
 
     if (maintenanceType) record.maintenanceType = maintenanceType;
     if (serviceDate) record.serviceDate = serviceDate;
-    if (nextDueDate) record.nextDueDate = nextDueDate;
+    if (nextDueDate !== undefined) record.nextDueDate = nextDueDate;
     if (remarks !== undefined) record.remarks = remarks;
     if (attachment !== undefined) record.attachment = attachment;
 
     await record.save();
 
-    // Re-sync vehicle service dates
     const newestRecord = await VehicleMaintenance.findOne({ vehicle: record.vehicle }).sort({ serviceDate: -1 });
     if (newestRecord) {
       await Vehicle.findByIdAndUpdate(record.vehicle, {
@@ -126,6 +123,7 @@ exports.updateMaintenance = async (req, res, next) => {
       });
     }
 
+    await refreshMaintenanceAlerts();
     res.status(200).json({ success: true, message: 'Maintenance record updated.', data: record });
   } catch (err) {
     next(err);
@@ -145,7 +143,6 @@ exports.deleteMaintenance = async (req, res, next) => {
     const vehicleId = record.vehicle;
     await record.deleteOne();
 
-    // Re-sync vehicle service dates after deletion
     const newestRecord = await VehicleMaintenance.findOne({ vehicle: vehicleId }).sort({ serviceDate: -1 });
     if (newestRecord) {
       await Vehicle.findByIdAndUpdate(vehicleId, {
@@ -159,25 +156,46 @@ exports.deleteMaintenance = async (req, res, next) => {
       });
     }
 
+    await refreshMaintenanceAlerts();
     res.status(200).json({ success: true, message: 'Maintenance record deleted.' });
   } catch (err) {
     next(err);
   }
 };
 
-// @desc    Get upcoming maintenance alerts
+// @desc    Get upcoming maintenance alerts (1 read from systemSummaries/alerts)
 // @route   GET /api/v1/vehicle-maintenance/alerts/due
 // @access  Private
 exports.getMaintenanceAlerts = async (req, res, next) => {
   try {
-    const days = parseInt(req.query.days) || 30;
+    const days = parseInt(req.query.days, 10) || 30;
     const cutoff = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
 
-    const upcoming = await VehicleMaintenance.find({
-      nextDueDate: { $lte: cutoff, $ne: null },
-    })
-      .populate('vehicle', 'registrationNumber vehicleType make model')
-      .sort({ nextDueDate: 1 });
+    const alertsDoc = await getSummaryDoc('alerts', { dueMaintenance: [] });
+    const dueList = (alertsDoc.dueMaintenance || []).filter(
+      (item) => item.nextDueDate && new Date(item.nextDueDate) <= cutoff
+    );
+
+    // Enrich vehicle registration info from the single vehicle shard if needed
+    const vehicles = await Vehicle.find({ isActive: true });
+    const vehMap = new Map(vehicles.map((v) => [String(v._id || v.id), v]));
+
+    const upcoming = dueList.map((item) => {
+      const v = vehMap.get(String(item.vehicleId));
+      return {
+        vehicle: v
+          ? {
+              _id: v._id,
+              registrationNumber: v.registrationNumber,
+              vehicleType: v.vehicleType,
+              make: v.make,
+              model: v.model,
+            }
+          : { _id: item.vehicleId, registrationNumber: item.regNo },
+        maintenanceType: item.maintenanceType,
+        nextDueDate: item.nextDueDate,
+      };
+    });
 
     res.status(200).json({ success: true, count: upcoming.length, data: upcoming });
   } catch (err) {

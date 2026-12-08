@@ -1,5 +1,10 @@
 const admin = require('firebase-admin');
+const fs = require('fs');
 const path = require('path');
+const dotenv = require('dotenv');
+
+dotenv.config({ path: path.resolve(__dirname, '..', '.env') });
+dotenv.config({ path: path.resolve(__dirname, '..', '..', '.env') });
 
 
 
@@ -21,7 +26,6 @@ const initFirebase = () => {
     };
 
     // 1. Render Secret File (no size limit) — recommended for Render deployments
-    const fs = require('fs');
     const secretPath = process.env.FIREBASE_SECRET_FILE || '/etc/secrets/firebase-service-account.json';
     if (fs.existsSync(secretPath)) {
       serviceAccount = JSON.parse(fs.readFileSync(secretPath, 'utf8'));
@@ -51,7 +55,13 @@ const initFirebase = () => {
 
     // 5. Local file fallback (development)
     } else {
-      serviceAccount = require('./firebase-service-account.json');
+      const localPath = path.resolve(__dirname, 'firebase-service-account.json');
+      if (!fs.existsSync(localPath)) {
+        throw new Error(
+          'Missing Firebase Admin SDK service account credentials. Set FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY (or FIREBASE_SERVICE_ACCOUNT_JSON) in .env, or place firebase-service-account.json in server/config/.'
+        );
+      }
+      serviceAccount = require(localPath);
     }
 
     // Fix private key formatting if loaded as escaped string
@@ -62,7 +72,7 @@ const initFirebase = () => {
     if (!admin.apps.length) {
       admin.initializeApp({
         credential: admin.credential.cert(serviceAccount),
-        storageBucket: process.env.FIREBASE_STORAGE_BUCKET || 'jbroadlines.firebasestorage.app',
+        storageBucket: process.env.FIREBASE_STORAGE_BUCKET || 'jb-roadlines.firebasestorage.app',
       });
     }
 

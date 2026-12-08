@@ -444,9 +444,13 @@ exports.createMileageLog = async (req, res, next) => {
     const unitCost = Number(costPerLitre) || 0;
     const computedTotalCost = Number(totalCost) || (unitCost > 0 ? Number((unitCost * fuel).toFixed(2)) : 0);
 
+    const vehicleObj = await Vehicle.findById(targetVehicle);
+    const logDate = date || new Date().toISOString().split('T')[0];
+
     const newLog = await MileageLog.create({
       vehicle: targetVehicle,
-      date: date || new Date().toISOString().split('T')[0],
+      vehicleRegNo: vehicleObj?.registrationNumber || null,
+      date: logDate,
       kmTravelled: km,
       fuelLitres: fuel,
       averageKmPerLitre,
@@ -455,9 +459,26 @@ exports.createMileageLog = async (req, res, next) => {
       costPerLitre: unitCost,
       totalCost: computedTotalCost,
       notes: (notes || '').trim(),
+      source: 'manual',
+      sourceId: null,
       createdBy: req.user.id,
       createdAt: new Date().toISOString(),
     });
+
+    if (vehicleObj) {
+      const prevStats = vehicleObj.fuelStats || { totalKm: 0, totalFuelLitres: 0, avgMileage: 0, lastLogDate: null };
+      const newKm = (Number(prevStats.totalKm) || 0) + km;
+      const newFuel = (Number(prevStats.totalFuelLitres) || 0) + fuel;
+      await Vehicle.findByIdAndUpdate(targetVehicle, {
+        latestOdometer: endOdo !== undefined && !isNaN(endOdo) ? endOdo : vehicleObj.latestOdometer,
+        fuelStats: {
+          totalKm: Number(newKm.toFixed(1)),
+          totalFuelLitres: Number(newFuel.toFixed(1)),
+          avgMileage: newFuel > 0 ? Number((newKm / newFuel).toFixed(2)) : 0,
+          lastLogDate: logDate,
+        },
+      });
+    }
 
     res.status(201).json({
       success: true,

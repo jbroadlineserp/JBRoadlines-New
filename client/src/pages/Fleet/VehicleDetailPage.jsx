@@ -105,11 +105,11 @@ export default function VehicleDetailPage() {
       }
       const filename = `JB_Roadlines_Fleet_Average_Report_${new Date().toISOString().slice(0, 10)}.pdf`;
       const opt = {
-        margin: [6, 6, 6, 6],
+        margin: [8, 8, 8, 8],
         filename,
         image: { type: 'jpeg', quality: 0.98 },
         html2canvas: { scale: 2, useCORS: true, letterRendering: true },
-        jsPDF: { unit: 'mm', format: 'a4', orientation: 'landscape' },
+        jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
         pagebreak: { mode: ['avoid-all', 'css', 'legacy'] },
       };
       await html2pdf().set(opt).from(element).save();
@@ -1520,15 +1520,15 @@ export default function VehicleDetailPage() {
 
       {/* Hidden Container for Fleet Average & Mileage PDF Export */}
       <div style={{ position: 'absolute', left: '-9999px', top: '-9999px' }}>
-        <div ref={pdfPrintRef} style={{ width: '1080px', padding: '24px', backgroundColor: '#ffffff', color: '#0f172a', fontFamily: 'Arial, sans-serif' }}>
+        <div ref={pdfPrintRef} style={{ width: '720px', padding: '24px', backgroundColor: '#ffffff', color: '#0f172a', fontFamily: 'Arial, sans-serif' }}>
           {/* Header */}
           <div style={{ borderBottom: '2px solid #0284c7', paddingBottom: '12px', marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
             <div>
-              <h1 style={{ margin: 0, fontSize: '24px', fontWeight: 'bold', color: '#0f172a', letterSpacing: '0.5px' }}>J.B. ROADLINES</h1>
+              <h1 style={{ margin: 0, fontSize: '22px', fontWeight: 'bold', color: '#0f172a', letterSpacing: '0.5px' }}>J.B. ROADLINES</h1>
               <p style={{ margin: '3px 0 0 0', fontSize: '11px', color: '#64748b' }}>Transport Contractors &amp; Fleet Operations Management</p>
             </div>
             <div style={{ textAlign: 'right' }}>
-              <h2 style={{ margin: 0, fontSize: '15px', fontWeight: 'bold', color: '#0284c7', textTransform: 'uppercase' }}>Fleet Average &amp; Mileage Report</h2>
+              <h2 style={{ margin: 0, fontSize: '14px', fontWeight: 'bold', color: '#0284c7', textTransform: 'uppercase' }}>Fleet Average Report</h2>
               <p style={{ margin: '3px 0 0 0', fontSize: '10px', color: '#64748b' }}>
                 Generated: {new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })}
               </p>
@@ -1538,66 +1538,26 @@ export default function VehicleDetailPage() {
             </div>
           </div>
 
-          {/* Table */}
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10px' }}>
+          {/* Table (Only Sr. No., Vehicle No., Latest Avg (km/L)) */}
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11px' }}>
             <thead>
               <tr style={{ backgroundColor: '#f1f5f9', borderBottom: '2px solid #cbd5e1' }}>
-                <th style={{ padding: '7px 8px', textAlign: 'center', width: '32px' }}>#</th>
-                <th style={{ padding: '7px 8px', textAlign: 'left' }}>Vehicle No.</th>
-                <th style={{ padding: '7px 8px', textAlign: 'left' }}>Type &amp; Model</th>
-                <th style={{ padding: '7px 8px', textAlign: 'right' }}>Latest Odometer</th>
-                <th style={{ padding: '7px 8px', textAlign: 'right' }}>Total Distance</th>
-                <th style={{ padding: '7px 8px', textAlign: 'right' }}>Total Fuel (L)</th>
-                <th style={{ padding: '7px 8px', textAlign: 'center', backgroundColor: '#e0f2fe' }}>Latest Avg (km/L)</th>
-                <th style={{ padding: '7px 8px', textAlign: 'center', backgroundColor: '#dcfce7' }}>Overall Avg (km/L)</th>
-                <th style={{ padding: '7px 8px', textAlign: 'center' }}>Entries</th>
+                <th style={{ padding: '8px 10px', textAlign: 'center', width: '70px' }}>Sr. No.</th>
+                <th style={{ padding: '8px 12px', textAlign: 'left' }}>Vehicle No.</th>
+                <th style={{ padding: '8px 12px', textAlign: 'center', width: '180px', backgroundColor: '#e0f2fe' }}>Latest Avg (km/L)</th>
               </tr>
             </thead>
             <tbody>
               {fleetVehicles.map((v, idx) => (
-                <tr key={v.vehicleId || idx} style={{ borderBottom: '1px solid #e2e8f0', backgroundColor: idx % 2 === 0 ? '#ffffff' : '#f8fafc' }}>
-                  <td style={{ padding: '6px 8px', textAlign: 'center', color: '#64748b' }}>{idx + 1}</td>
-                  <td style={{ padding: '6px 8px', fontWeight: 'bold', fontFamily: 'monospace', color: '#0f172a' }}>{v.registrationNumber}</td>
-                  <td style={{ padding: '6px 8px', color: '#334155' }}>{v.make} {v.model} ({v.vehicleType})</td>
-                  <td style={{ padding: '6px 8px', textAlign: 'right', fontFamily: 'monospace' }}>
-                    {v.latestOdometer ? `${Number(v.latestOdometer).toLocaleString('en-IN')} km` : '—'}
-                  </td>
-                  <td style={{ padding: '6px 8px', textAlign: 'right', fontFamily: 'monospace', fontWeight: '600' }}>
-                    {v.totalKm > 0 ? `${Number(v.totalKm).toLocaleString('en-IN')} km` : '—'}
-                  </td>
-                  <td style={{ padding: '6px 8px', textAlign: 'right', fontFamily: 'monospace' }}>
-                    {v.totalFuelLitres > 0 ? `${Number(v.totalFuelLitres).toLocaleString('en-IN')} L` : '—'}
-                  </td>
-                  <td style={{ padding: '6px 8px', textAlign: 'center', fontWeight: 'bold', fontFamily: 'monospace', color: '#0284c7', backgroundColor: '#f0f9ff' }}>
+                <tr key={v.vehicleId || idx} style={{ borderBottom: '1px solid #e2e8f0', backgroundColor: idx % 2 === 0 ? '#ffffff' : '#f8fafc', breakInside: 'avoid' }}>
+                  <td style={{ padding: '7px 10px', textAlign: 'center', color: '#64748b' }}>{idx + 1}</td>
+                  <td style={{ padding: '7px 12px', fontWeight: 'bold', fontFamily: 'monospace', color: '#0f172a' }}>{v.registrationNumber}</td>
+                  <td style={{ padding: '7px 12px', textAlign: 'center', fontWeight: 'bold', fontFamily: 'monospace', color: '#0284c7', backgroundColor: '#f0f9ff' }}>
                     {v.latestAverage > 0 ? `${v.latestAverage} km/L` : '0.00'}
                   </td>
-                  <td style={{ padding: '6px 8px', textAlign: 'center', fontWeight: 'bold', fontFamily: 'monospace', color: '#16a34a', backgroundColor: '#f0fdf4' }}>
-                    {v.overallAverage > 0 ? `${v.overallAverage} km/L` : '0.00'}
-                  </td>
-                  <td style={{ padding: '6px 8px', textAlign: 'center', color: '#64748b' }}>{v.totalEntries}</td>
                 </tr>
               ))}
             </tbody>
-            <tfoot>
-              {(() => {
-                const totalDist = fleetVehicles.reduce((s, x) => s + (Number(x.totalKm) || 0), 0);
-                const totalFuel = fleetVehicles.reduce((s, x) => s + (Number(x.totalFuelLitres) || 0), 0);
-                const fleetAvg = totalFuel > 0 ? (totalDist / totalFuel).toFixed(2) : '0.00';
-                return (
-                  <tr style={{ backgroundColor: '#f1f5f9', fontWeight: 'bold', borderTop: '2px solid #94a3b8' }}>
-                    <td colSpan={4} style={{ padding: '8px', textAlign: 'right' }}>FLEET TOTALS:</td>
-                    <td style={{ padding: '8px', textAlign: 'right', fontFamily: 'monospace' }}>{totalDist.toLocaleString('en-IN')} km</td>
-                    <td style={{ padding: '8px', textAlign: 'right', fontFamily: 'monospace' }}>{totalFuel.toLocaleString('en-IN')} L</td>
-                    <td colSpan={2} style={{ padding: '8px', textAlign: 'center', fontFamily: 'monospace', color: '#16a34a' }}>
-                      Fleet Average: {fleetAvg} km/L
-                    </td>
-                    <td style={{ padding: '8px', textAlign: 'center' }}>
-                      {fleetVehicles.reduce((s, x) => s + (x.totalEntries || 0), 0)}
-                    </td>
-                  </tr>
-                );
-              })()}
-            </tfoot>
           </table>
         </div>
       </div>

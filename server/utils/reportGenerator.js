@@ -80,6 +80,8 @@ const generatePlantTruckDetailsPDF = (data, reportDate) => {
   });
 
   const SANAND_VEHICLE_ORDER = [
+    'GJ04AT8847',
+    'GJ04AW4372',
     'GJ04AW4350',
     'GJ04AW7232',
     'GJ04AW7332',

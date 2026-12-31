@@ -817,6 +817,36 @@ export default function FinanceDashboard() {
                   })}
                 </tbody>
               </table>
+              {monthlySummary.some(m => (m.unlinkedExpenses || 0) > 0) && (
+                <div className="px-5 py-3.5 bg-amber-500/10 border-t border-amber-500/20 text-xs text-slate-600 space-y-1.5">
+                  <div className="flex items-start gap-2 font-semibold text-amber-500">
+                    <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                    <span>
+                      Note: Fleet Monthly Business Summary includes{' '}
+                      <span className="font-bold">
+                        {formatCurrency(monthlySummary.reduce((s, m) => s + (m.unlinkedExpenses || 0), 0))}
+                      </span>{' '}
+                      in general/unlinked expense(s) without a vehicle assigned (not shown in the vehicle-wise Detailed P&amp;L table above):
+                    </span>
+                  </div>
+                  <div className="pl-5 space-y-0.5 text-[11px] text-slate-500">
+                    {monthlySummary
+                      .filter(m => (m.unlinkedExpenses || 0) > 0)
+                      .map((m, mIdx) => (
+                        <div key={mIdx} className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span className="font-semibold text-slate-700">{m.monthName} {m.year}:</span>
+                          {(m.unlinkedExpenseItems || []).map((item, iIdx) => (
+                            <span key={iIdx} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
+                              <span className="font-mono text-brand">{item.expenseNumber}</span>
+                              <span>({item.category}{item.vendorName ? ` — ${item.vendorName}` : ''}{item.description ? ` — ${item.description}` : ''})</span>
+                              <span className="font-bold text-red-500">{formatCurrency(item.amount)}</span>
+                            </span>
+                          ))}
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <div className="p-8 text-center text-xs text-slate-400">No monthly business summary data compiled.</div>

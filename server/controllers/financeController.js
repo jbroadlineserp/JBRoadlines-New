@@ -1474,6 +1474,8 @@ exports.getVehicleProfitability = async (req, res, next) => {
           trips: 0,
           expenses: 0,
           netProfit: 0,
+          unlinkedExpenses: 0,
+          unlinkedExpenseItems: [],
         };
       }
       monthlySummaryMap[key].revenue += getManualSignedAmount(mr);
@@ -1492,6 +1494,8 @@ exports.getVehicleProfitability = async (req, res, next) => {
           trips: 0,
           expenses: 0,
           netProfit: 0,
+          unlinkedExpenses: 0,
+          unlinkedExpenseItems: [],
         };
       }
       monthlySummaryMap[key].trips += 1;
@@ -1561,9 +1565,23 @@ exports.getVehicleProfitability = async (req, res, next) => {
           trips: 0,
           expenses: 0,
           netProfit: 0,
+          unlinkedExpenses: 0,
+          unlinkedExpenseItems: [],
         };
       }
-      monthlySummaryMap[key].expenses += Number(e.totalAmount || e.amount || 0);
+      const expAmt = Number(e.totalAmount || e.amount || 0);
+      monthlySummaryMap[key].expenses += expAmt;
+      const isLinkedToKnownVehicle = allVehicles.some(v => matchDocToVehicle(e.linkedVehicle, v));
+      if (!isLinkedToKnownVehicle && expAmt > 0) {
+        monthlySummaryMap[key].unlinkedExpenses += expAmt;
+        monthlySummaryMap[key].unlinkedExpenseItems.push({
+          expenseNumber: e.expenseNumber || String(e._id || ''),
+          category: e.category || 'other',
+          amount: expAmt,
+          vendorName: e.vendorName || '',
+          description: e.description || '',
+        });
+      }
     });
 
     // Include computed Driver Expense (Salary + DA + Per Trip) in Monthly Business Summary

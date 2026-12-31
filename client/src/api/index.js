@@ -83,6 +83,9 @@ export const financeAPI = {
   getRevenueReports: (params) => api.get('/finance/revenue-reports', { params }),
   getVehicleProfitability: (params) => api.get('/finance/vehicle-profitability', { params }),
   deleteVehicleProfitability: (vehicleId) => api.delete(`/finance/vehicle-profitability/${vehicleId}`),
+  getManualRevenues: (params) => api.get('/finance/manual-revenue', { params }),
+  createManualRevenue: (data) => api.post('/finance/manual-revenue', data),
+  deleteManualRevenue: (id) => api.delete(`/finance/manual-revenue/${id}`),
 };
 
 export const ccLedgerAPI = {

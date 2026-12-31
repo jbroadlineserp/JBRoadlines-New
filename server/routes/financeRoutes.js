@@ -14,6 +14,9 @@ const {
   getRevenueReports,
   getVehicleProfitability,
   deleteVehicleProfitability,
+  getManualRevenues,
+  createManualRevenue,
+  deleteManualRevenue,
   deleteLedgerEntry,
   bulkDeleteLedgerEntries,
 } = require('../controllers/financeController');
@@ -31,6 +34,12 @@ router.get('/vehicle-performance', getVehiclePerformance);
 router.get('/revenue-reports',     getRevenueReports);
 router.get('/vehicle-profitability', getVehicleProfitability);
 router.delete('/vehicle-profitability/:vehicleId', deleteVehicleProfitability);
+
+// Manual revenue (Gain / Loss) endpoints
+router.route('/manual-revenue')
+  .get(getManualRevenues)
+  .post(createManualRevenue);
+router.delete('/manual-revenue/:id', deleteManualRevenue);
 
 // Existing finance endpoints
 router.get('/profit-loss',    getProfitLoss);

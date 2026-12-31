@@ -8,6 +8,12 @@ const Plant = require('../models/Plant');
 const Driver = require('../models/Driver');
 const DriverSettlement = require('../models/DriverSettlement');
 const DriverAttendance = require('../models/DriverAttendance');
+const ManualRevenue = require('../models/ManualRevenue');
+
+const getManualSignedAmount = (mr) => {
+  const amt = Number(mr?.amount) || 0;
+  return mr?.type === 'loss' ? -Math.abs(amt) : Math.abs(amt);
+};
 const { buildQuery } = require('../utils/queryBuilder');
 const { syncExpenseToDriverLedger } = require('../utils/driverLedgerHelper');
 const { getSummaryDoc, trackCustomerMonth } = require('../utils/summaryManager');
@@ -223,13 +229,22 @@ exports.getFinanceSummary = async (req, res, next) => {
       : Array.from({ length: 12 }, (_, i) => `${targetYear}-${String(i + 1).padStart(2, '0')}`);
 
     // Read ONLY monthly headers (0 chunk reads for trips & expenses!)
-    const [tripHeaders, expenseHeaders, invoiceHeaders] = await Promise.all([
+    const [tripHeaders, expenseHeaders, invoiceHeaders, allManualRevenues] = await Promise.all([
       Trip.getMonthHeaders(monthKeys),
       Expense.getMonthHeaders(monthKeys),
       Invoice.getMonthHeaders(monthKeys),
+      ManualRevenue.find({}),
     ]);
 
-    const totalFreightRevenue = tripHeaders.reduce((s, h) => s + (Number(h.stats?.totalFreight) || 0), 0);
+    const manualRevSum = (allManualRevenues || []).reduce((s, mr) => {
+      const ym = getYearMonth(mr.date || mr.createdAt);
+      if (!ym) return s;
+      const mk = `${ym.year}-${String(ym.month).padStart(2, '0')}`;
+      if (!monthKeys.includes(mk)) return s;
+      return s + getManualSignedAmount(mr);
+    }, 0);
+
+    const totalFreightRevenue = tripHeaders.reduce((s, h) => s + (Number(h.stats?.totalFreight) || 0), 0) + manualRevSum;
     const totalTripsCount = tripHeaders.reduce((s, h) => {
       const cancelled = Number(h.stats?.byStatus?.cancelled) || 0;
       return s + Math.max(0, (Number(h.totalCount) || 0) - cancelled);
@@ -314,21 +329,29 @@ exports.getCashflow = async (req, res, next) => {
     }
 
     const monthKeys = timeline.map((b) => b.monthKey);
-    const [tripHeaders, expenseHeaders, invoiceHeaders] = await Promise.all([
+    const [tripHeaders, expenseHeaders, invoiceHeaders, allManualRevenues] = await Promise.all([
       Trip.getMonthHeaders(monthKeys),
       Expense.getMonthHeaders(monthKeys),
       Invoice.getMonthHeaders(monthKeys),
+      ManualRevenue.find({}),
     ]);
 
     const tripMap = new Map(tripHeaders.map((h) => [h.monthKey, h]));
     const expMap = new Map(expenseHeaders.map((h) => [h.monthKey, h]));
     const invMap = new Map(invoiceHeaders.map((h) => [h.monthKey, h]));
+    const manualRevByMonth = new Map();
+    (allManualRevenues || []).forEach((mr) => {
+      const ym = getYearMonth(mr.date || mr.createdAt);
+      if (!ym) return;
+      const mk = `${ym.year}-${String(ym.month).padStart(2, '0')}`;
+      manualRevByMonth.set(mk, (manualRevByMonth.get(mk) || 0) + getManualSignedAmount(mr));
+    });
 
     timeline.forEach((b) => {
       const th = tripMap.get(b.monthKey);
       const ih = invMap.get(b.monthKey);
       const eh = expMap.get(b.monthKey);
-      b.revenue = Number(th?.stats?.totalFreight) || 0;
+      b.revenue = (Number(th?.stats?.totalFreight) || 0) + (manualRevByMonth.get(b.monthKey) || 0);
       if (b.revenue === 0 && ih) {
         b.revenue = Number(ih.totalCollected) || Number(ih.totalBilled) || 0;
       }
@@ -502,9 +525,10 @@ exports.getRevenueReports = async (req, res, next) => {
 
     // Fast header-only path when no date filter is passed (0 trip chunk reads!)
     if (!fromDate && !toDate) {
-      const [tripHeaders, allVehicles] = await Promise.all([
+      const [tripHeaders, allVehicles, allManualRevenues] = await Promise.all([
         Trip.getMonthHeaders(),
         Vehicle.find({}),
+        ManualRevenue.find({}),
       ]);
 
       const vehMap = {};
@@ -515,7 +539,7 @@ exports.getRevenueReports = async (req, res, next) => {
 
       const vehicleRevMap = {};
       const plantRevMap = {};
-      const monthlyRevenue = [];
+      const monthlyRevMap = {};
 
       for (const th of tripHeaders) {
         const [yStr, mStr] = String(th.monthKey || '').split('-');
@@ -525,12 +549,13 @@ exports.getRevenueReports = async (req, res, next) => {
         const totalInMonth = (Number(th.totalCount) || Object.values(byStatus).reduce((s, n) => s + (Number(n) || 0), 0)) - cancelledCount;
 
         if (yStr && mStr) {
-          monthlyRevenue.push({
+          const mk = `${Number(yStr)}-${String(Number(mStr)).padStart(2, '0')}`;
+          monthlyRevMap[mk] = {
             year: Number(yStr),
             month: Number(mStr),
             revenue: Number(stats.totalFreight) || 0,
             tripCount: Math.max(0, totalInMonth),
-          });
+          };
         }
 
         for (const [vId, vStat] of Object.entries(stats.byVehicle || {})) {
@@ -559,6 +584,44 @@ exports.getRevenueReports = async (req, res, next) => {
         }
       }
 
+      // Include manual revenue adjustments (gain = +, loss = -)
+      (allManualRevenues || []).forEach((mr) => {
+        const signed = getManualSignedAmount(mr);
+        const vId = String(mr.vehicle || '');
+        if (vId) {
+          if (!vehicleRevMap[vId]) {
+            const resolved = vehMap[vId] || {};
+            vehicleRevMap[vId] = {
+              _id: vId,
+              revenue: 0,
+              tripCount: 0,
+              registrationNumber: resolved.registrationNumber || mr.vehicleRegNo || 'Unknown Vehicle',
+              vehicleType: resolved.vehicleType || '',
+              make: resolved.make || '',
+              model: resolved.model || '',
+            };
+          }
+          vehicleRevMap[vId].revenue += signed;
+        }
+
+        const resolvedVeh = vehMap[vId] || {};
+        const pName = resolvedVeh.plant || resolvedVeh.currentLocation || 'Manual Adjustments';
+        if (!plantRevMap[pName]) {
+          plantRevMap[pName] = { _id: pName, plantName: pName, revenue: 0, tripCount: 0 };
+        }
+        plantRevMap[pName].revenue += signed;
+
+        const ym = getYearMonth(mr.date || mr.createdAt);
+        if (ym) {
+          const mk = `${ym.year}-${String(ym.month).padStart(2, '0')}`;
+          if (!monthlyRevMap[mk]) {
+            monthlyRevMap[mk] = { year: ym.year, month: ym.month, revenue: 0, tripCount: 0 };
+          }
+          monthlyRevMap[mk].revenue += signed;
+        }
+      });
+
+      const monthlyRevenue = Object.values(monthlyRevMap);
       const vehicleRevenue = Object.values(vehicleRevMap).sort((a, b) => b.revenue - a.revenue);
       const plantRevenue = Object.values(plantRevMap).sort((a, b) => b.revenue - a.revenue);
       monthlyRevenue.sort((a, b) => (b.year !== a.year ? b.year - a.year : b.month - a.month));
@@ -574,10 +637,11 @@ exports.getRevenueReports = async (req, res, next) => {
     if (fromDate) tripFilter.scheduledDeparture.$gte = fromDate;
     if (toDate) tripFilter.scheduledDeparture.$lte = toDate;
 
-    const [allTrips, allVehicles, allPlants] = await Promise.all([
+    const [allTrips, allVehicles, allPlants, allManualRevenues] = await Promise.all([
       Trip.find(tripFilter),
       Vehicle.find({}),
       Plant.find({}),
+      ManualRevenue.find({}),
     ]);
 
     const vehMap = {};
@@ -665,6 +729,54 @@ exports.getRevenueReports = async (req, res, next) => {
       monthlyRevMap[key].revenue += Number(t.freight?.amount) || 0;
       monthlyRevMap[key].tripCount += 1;
     });
+    // Filter manual revenues by date if provided
+    const filteredManualRevenues = (allManualRevenues || []).filter(mr => {
+      const d = getDocDate(mr.date || mr.createdAt);
+      if (fromDate && d && d < fromDate) return false;
+      if (toDate && d && d > toDate) return false;
+      return true;
+    });
+
+    filteredManualRevenues.forEach(mr => {
+      const signed = getManualSignedAmount(mr);
+      const vId = String(mr.vehicle || '');
+      if (vId) {
+        if (!vehicleRevMap[vId]) {
+          const resolved = vehMap[vId] || {};
+          vehicleRevMap[vId] = {
+            _id: vId,
+            revenue: 0,
+            tripCount: 0,
+            registrationNumber: resolved.registrationNumber || mr.vehicleRegNo || 'Unknown Vehicle',
+            vehicleType: resolved.vehicleType || '',
+            make: resolved.make || '',
+            model: resolved.model || '',
+          };
+        }
+        vehicleRevMap[vId].revenue += signed;
+      }
+
+      const resolvedVeh = vehMap[vId] || {};
+      const pName = resolvedVeh.plant || resolvedVeh.currentLocation || 'Manual Adjustments';
+      if (!plantRevMap[pName]) {
+        plantRevMap[pName] = { _id: pName, plantName: pName, revenue: 0, tripCount: 0 };
+      }
+      plantRevMap[pName].revenue += signed;
+
+      const ym = getYearMonth(mr.date || mr.createdAt);
+      if (ym) {
+        const key = `${ym.year}-${String(ym.month).padStart(2, '0')}`;
+        if (!monthlyRevMap[key]) {
+          monthlyRevMap[key] = { year: ym.year, month: ym.month, revenue: 0, tripCount: 0 };
+        }
+        monthlyRevMap[key].revenue += signed;
+      }
+    });
+
+    // Re-sort vehicleRevenue & plantRevenue after manual revenue additions
+    vehicleRevenue.sort((a, b) => b.revenue - a.revenue);
+    plantRevenue.sort((a, b) => b.revenue - a.revenue);
+
     const monthlyRevenue = Object.values(monthlyRevMap).sort((a, b) => {
       if (b.year !== a.year) return b.year - a.year;
       return b.month - a.month;
@@ -1031,7 +1143,7 @@ exports.getVehicleProfitability = async (req, res, next) => {
     }
 
     const vehicleFilter = vehicleId ? { _id: vehicleId } : {};
-    const [allVehicles, allPlants, allTrips, allExpenses, allDrivers, allSettlements, allAttendance, allLedgerEntries] = await Promise.all([
+    const [allVehicles, allPlants, allTrips, allExpenses, allDrivers, allSettlements, allAttendance, allLedgerEntries, allManualRevenues] = await Promise.all([
       Vehicle.find(vehicleFilter),
       Plant.find({}),
       Trip.find(tripFilter),
@@ -1040,6 +1152,7 @@ exports.getVehicleProfitability = async (req, res, next) => {
       DriverSettlement.find(settleFilter),
       DriverAttendance.find(attFilter),
       LedgerEntry.find(ledFilter),
+      ManualRevenue.find({}),
     ]);
 
     const vehicleDriverExpenseMap = buildVehicleDriverExpenseMap({
@@ -1102,13 +1215,29 @@ exports.getVehicleProfitability = async (req, res, next) => {
       tripExpenseCategoriesInDb.get(tId).add(c);
     });
 
+    // Filter manual revenues for selected year/month and optional vehicle
+    const filteredManualRevenues = (allManualRevenues || []).filter(mr => {
+      if (vehicleId && !matchDocToVehicle(mr.vehicle, { _id: vehicleId, id: vehicleId })) {
+        return false;
+      }
+      if (!targetYear) return true;
+      const ym = getYearMonth(mr.date || mr.createdAt);
+      if (!ym) return false;
+      if (ym.year !== targetYear) return false;
+      if (targetMonth && ym.month !== targetMonth) return false;
+      return true;
+    });
+
     // Compile vehicle reports
     const report = allVehicles.map(vehicle => {
       const vehicleTrips = filteredTrips.filter(t => matchDocToVehicle(t.vehicle, vehicle));
       const vehicleExpenses = filteredExpenses.filter(e => matchDocToVehicle(e.linkedVehicle, vehicle));
+      const vehicleManualRevs = filteredManualRevenues.filter(mr => matchDocToVehicle(mr.vehicle, vehicle));
 
       const totalTrips = vehicleTrips.length;
-      const totalFreightRevenue = vehicleTrips.reduce((sum, t) => sum + (Number(t.freight?.amount) || 0), 0);
+      const tripFreightRevenue = vehicleTrips.reduce((sum, t) => sum + (Number(t.freight?.amount) || 0), 0);
+      const manualRevAdjustment = vehicleManualRevs.reduce((sum, mr) => sum + getManualSignedAmount(mr), 0);
+      const totalFreightRevenue = tripFreightRevenue + manualRevAdjustment;
 
       const expBreakdown = {
         diesel: 0,
@@ -1301,6 +1430,27 @@ exports.getVehicleProfitability = async (req, res, next) => {
     const monthlySummaryMap = {};
     const monthsName = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
+    // Include manual revenue adjustments in Monthly Business Summary
+    (allManualRevenues || []).forEach(mr => {
+      if (vehicleId && !matchDocToVehicle(mr.vehicle, { _id: vehicleId, id: vehicleId })) return;
+      const ym = getYearMonth(mr.date || mr.createdAt);
+      if (!ym) return;
+      if (targetYear && ym.year !== targetYear) return;
+      const key = `${ym.year}-${ym.month}`;
+      if (!monthlySummaryMap[key]) {
+        monthlySummaryMap[key] = {
+          year: ym.year,
+          month: ym.month,
+          monthName: monthsName[ym.month - 1] || `M${ym.month}`,
+          revenue: 0,
+          trips: 0,
+          expenses: 0,
+          netProfit: 0,
+        };
+      }
+      monthlySummaryMap[key].revenue += getManualSignedAmount(mr);
+    });
+
     allTrips.forEach(t => {
       const ym = getYearMonth(t.scheduledDeparture || t.createdAt || t.date);
       if (!ym) return;
@@ -1471,6 +1621,101 @@ exports.deleteVehicleProfitability = async (req, res, next) => {
     _bustCache('vehicle-profitability');
 
     res.status(200).json({ success: true, message: 'Vehicle deleted successfully from P&L spreadsheet.' });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// @desc    Get manual revenue adjustment entries (Gain / Loss log)
+// @route   GET /api/v1/finance/manual-revenue
+// @access  Private (admin, superadmin, accountant, manager)
+// ─────────────────────────────────────────────────────────────────────────────
+exports.getManualRevenues = async (req, res, next) => {
+  try {
+    const { vehicleId, type } = req.query;
+    const entries = await ManualRevenue.find({}).sort({ date: -1, createdAt: -1 });
+    const filtered = (entries || []).filter((e) => {
+      if (vehicleId && String(e.vehicle) !== String(vehicleId)) return false;
+      if (type && e.type !== type) return false;
+      return true;
+    });
+    res.status(200).json({ success: true, count: filtered.length, data: filtered });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// @desc    Create a manual revenue adjustment entry (Gain = +, Loss = -)
+// @route   POST /api/v1/finance/manual-revenue
+// @access  Private (admin, superadmin, accountant, manager)
+exports.createManualRevenue = async (req, res, next) => {
+  try {
+    const { vehicle: vehicleId, driver: driverId, date, type, amount, remarks } = req.body;
+
+    if (!vehicleId) {
+      return res.status(400).json({ success: false, message: 'Please select a vehicle.' });
+    }
+    const entryType = type === 'loss' ? 'loss' : 'gain';
+    const numericAmount = Number(amount);
+    if (!numericAmount || isNaN(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid positive amount.' });
+    }
+
+    const vehicle = await Vehicle.findById(vehicleId);
+    if (!vehicle) {
+      return res.status(404).json({ success: false, message: 'Vehicle not found.' });
+    }
+
+    let resolvedDriverId = driverId || null;
+    let resolvedDriverName = '';
+    const vDriverId = vehicle.currentDriver?._id || vehicle.currentDriver?.id || vehicle.currentDriver || null;
+    const targetDriverId = resolvedDriverId || vDriverId;
+    if (targetDriverId) {
+      const drv = await Driver.findById(targetDriverId);
+      if (drv) {
+        resolvedDriverId = drv._id || drv.id;
+        resolvedDriverName = drv.name || '';
+      }
+    }
+
+    const parsedDate = date ? new Date(date) : new Date();
+    const validDate = isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+
+    const entry = await ManualRevenue.create({
+      vehicle: vehicle._id || vehicle.id,
+      vehicleRegNo: vehicle.registrationNumber || '',
+      driver: resolvedDriverId,
+      driverName: resolvedDriverName || 'Unassigned',
+      date: validDate,
+      type: entryType,
+      amount: Math.abs(numericAmount),
+      signedAmount: entryType === 'loss' ? -Math.abs(numericAmount) : Math.abs(numericAmount),
+      remarks: (remarks || '').trim(),
+      createdBy: req.user?.id || req.user?._id || null,
+      createdByName: req.user?.name || 'Admin',
+    });
+
+    _bustCache('vehicle-profitability', 'summary', 'cashflow');
+
+    res.status(201).json({ success: true, data: entry });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// @desc    Delete a manual revenue adjustment entry
+// @route   DELETE /api/v1/finance/manual-revenue/:id
+// @access  Private (admin, superadmin, accountant, manager)
+exports.deleteManualRevenue = async (req, res, next) => {
+  try {
+    const entry = await ManualRevenue.findById(req.params.id);
+    if (!entry) {
+      return res.status(404).json({ success: false, message: 'Manual revenue entry not found.' });
+    }
+    await ManualRevenue.findByIdAndDelete(req.params.id);
+    _bustCache('vehicle-profitability', 'summary', 'cashflow');
+    res.status(200).json({ success: true, message: 'Manual revenue entry deleted.' });
   } catch (err) {
     next(err);
   }

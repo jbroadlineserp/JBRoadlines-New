@@ -11,7 +11,7 @@ import {
   LayoutDashboard, FileText, Receipt, BookOpen,
   TrendingUp, TrendingDown, IndianRupee, Clock, Truck,
   ArrowUpRight, ChevronRight, AlertCircle, CheckCircle2,
-  Calendar, Award, Percent, Download, CreditCard, Trash2,
+  Calendar, Award, Percent, Download, CreditCard, Trash2, PlusCircle,
 } from 'lucide-react';
 import ConfirmModal from '@components/shared/ConfirmModal';
 import { financeAPI } from '@api';
@@ -22,6 +22,7 @@ import {
 import ExpensesPage from './ExpensesPage';
 import LedgerPage from './LedgerPage';
 import CCLedgerPage from './CCLedgerPage';
+import AddRevenueTab from './AddRevenueTab';
 
 const SUB_TABS = [
   { key: 'profitability', label: 'Vehicle Profitability', icon: Truck },
@@ -31,6 +32,7 @@ const SUB_TABS = [
   { key: 'ledger',    label: 'Ledger',     icon: BookOpen },
   { key: 'cc-ledger', label: 'CC Ledger',  icon: CreditCard },
   { key: 'revenue',   label: 'Revenue Analysis', icon: TrendingUp },
+  { key: 'add-revenue', label: 'Add Revenue', icon: PlusCircle },
 ];
 
 const COLORS = ['#1E3A5F', '#F59E0B', '#10B981', '#EF4444', '#6366F1', '#EC4899'];
@@ -969,6 +971,7 @@ export default function FinanceDashboard() {
       {activeTab === 'overview' && renderOverview()}
       {activeTab === 'profitability' && renderProfitability()}
       {activeTab === 'revenue' && renderRevenueAnalysis()}
+      {activeTab === 'add-revenue' && <AddRevenueTab />}
       {activeTab === 'invoices' && renderInvoices()}
       {activeTab === 'expenses' && renderExpensesTab()}
       {activeTab === 'ledger' && renderLedgerTab()}

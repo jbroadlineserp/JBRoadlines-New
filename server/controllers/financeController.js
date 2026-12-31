@@ -854,12 +854,18 @@ function buildVehicleDriverExpenseMap({
   targetMonth,
 }) {
   const result = new Map(); // vehicleId -> { salary: number, incentive: number }
-  const addForVehicle = (vId, salaryAmt, incAmt) => {
+  result.byMonth = new Map(); // `${y}-${m}` -> total driver expense (salary + incentive)
+  const addForVehicle = (vId, salaryAmt, incAmt, ymStr = null) => {
     if (!vId) return;
     if (!result.has(vId)) result.set(vId, { salary: 0, incentive: 0 });
     const cur = result.get(vId);
-    cur.salary += Number(salaryAmt) || 0;
-    cur.incentive += Number(incAmt) || 0;
+    const s = Number(salaryAmt) || 0;
+    const i = Number(incAmt) || 0;
+    cur.salary += s;
+    cur.incentive += i;
+    if (ymStr) {
+      result.byMonth.set(ymStr, (result.byMonth.get(ymStr) || 0) + s + i);
+    }
   };
 
   // Map vehicle identifiers (id / regNo) -> canonical vehicle._id
@@ -1098,7 +1104,7 @@ function buildVehicleDriverExpenseMap({
       const extraSal = Math.max(0, comp.salary - manual.salary);
       const extraInc = Math.max(0, comp.incentive - manual.incentive);
       if (extraSal > 0 || extraInc > 0) {
-        addForVehicle(vId, extraSal, extraInc);
+        addForVehicle(vId, extraSal, extraInc, ymStr);
       }
     });
   });
@@ -1558,6 +1564,64 @@ exports.getVehicleProfitability = async (req, res, next) => {
         };
       }
       monthlySummaryMap[key].expenses += Number(e.totalAmount || e.amount || 0);
+    });
+
+    // Include computed Driver Expense (Salary + DA + Per Trip) in Monthly Business Summary
+    if (vehicleDriverExpenseMap.byMonth) {
+      vehicleDriverExpenseMap.byMonth.forEach((drvAmt, ymStr) => {
+        if (monthlySummaryMap[ymStr]) {
+          monthlySummaryMap[ymStr].expenses += drvAmt;
+        }
+      });
+    }
+
+    // Include Vehicle EMI per active month in Monthly Business Summary
+    const vehicleActiveYmSet = new Map(); // vId -> Set(`${y}-${m}`)
+    allTrips.forEach(t => {
+      const ym = getYearMonth(t.scheduledDeparture || t.createdAt || t.date);
+      const vId = extractDocId(t.vehicle);
+      if (ym && vId) {
+        if (!vehicleActiveYmSet.has(vId)) vehicleActiveYmSet.set(vId, new Set());
+        vehicleActiveYmSet.get(vId).add(`${ym.year}-${ym.month}`);
+      }
+    });
+    allExpenses.forEach(e => {
+      const ym = getYearMonth(e.expenseDate || e.createdAt || e.date);
+      const vId = extractDocId(e.linkedVehicle);
+      if (ym && vId) {
+        if (!vehicleActiveYmSet.has(vId)) vehicleActiveYmSet.set(vId, new Set());
+        vehicleActiveYmSet.get(vId).add(`${ym.year}-${ym.month}`);
+      }
+    });
+    allVehicles.forEach(vehicle => {
+      const vId = String(vehicle._id || vehicle.id || '');
+      const configuredEmi = (vehicle.emiAmount !== undefined && vehicle.emiAmount !== null && Number(vehicle.emiAmount) > 0)
+        ? Number(vehicle.emiAmount)
+        : 0;
+      if (configuredEmi <= 0) return;
+      const loanClosingDateVal = vehicle.loanClosingDate || vehicle.documents?.loanClosing?.expiryDate || null;
+      const closingDate = loanClosingDateVal ? new Date(loanClosingDateVal) : null;
+      if (closingDate) closingDate.setHours(23, 59, 59, 999);
+
+      if (targetYear && targetMonth) {
+        const key = `${targetYear}-${targetMonth}`;
+        const monthStart = new Date(targetYear, targetMonth - 1, 1);
+        if (monthlySummaryMap[key] && (!closingDate || monthStart <= closingDate)) {
+          monthlySummaryMap[key].expenses += configuredEmi;
+        }
+      } else {
+        const activeYms = vehicleActiveYmSet.get(vId);
+        if (activeYms) {
+          activeYms.forEach(key => {
+            if (!monthlySummaryMap[key]) return;
+            const [yS, mS] = key.split('-');
+            const monthStart = new Date(Number(yS), Number(mS) - 1, 1);
+            if (!closingDate || monthStart <= closingDate) {
+              monthlySummaryMap[key].expenses += configuredEmi;
+            }
+          });
+        }
+      }
     });
 
     Object.values(monthlySummaryMap).forEach(m => {

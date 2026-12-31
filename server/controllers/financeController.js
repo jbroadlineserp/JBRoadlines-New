@@ -890,7 +890,7 @@ function buildVehicleDriverExpenseMap({
     const vId = resolveVehicleId(t.vehicle);
     if (vId) {
       st.vehCounts.set(vId, (st.vehCounts.get(vId) || 0) + 1);
-      if (t.status === 'completed') {
+      if (t.status !== 'cancelled') {
         st.completedVehCounts.set(vId, (st.completedVehCounts.get(vId) || 0) + 1);
       }
     }

@@ -240,9 +240,9 @@ exports.calculateMonthlySettlement = async (req, res, next) => {
       status: { $ne: 'cancelled' }
     });
 
-    // 1. Read per-trip rate and completed trip count
+    // 1. Read per-trip rate and valid (non-cancelled) trip count
     const perTripRate = Number(driver.salary?.perTrip) || 0;
-    const completedTripsCount = trips.filter(t => t.status === 'completed').length;
+    const completedTripsCount = trips.length;
 
     // 2. Monthly Advance: Auto-sum from driver ledger entries with type 'advance' for that month
     // If ledger has entries, sum them. Otherwise fallback to driver.monthlyAdvance
@@ -632,7 +632,7 @@ exports.getDriverDashboardSummary = async (req, res, next) => {
       if (!driverTripDaysMap[dKey]) driverTripDaysMap[dKey] = new Set();
       const d = t.actualArrival || t.scheduledDeparture || t.createdAt;
       if (d) driverTripDaysMap[dKey].add(new Date(d).toISOString().slice(0, 10));
-      if (t.status === 'completed' && dKey) {
+      if (t.status !== 'cancelled' && dKey) {
         driverCompletedTripsMap[dKey] = (driverCompletedTripsMap[dKey] || 0) + 1;
       }
     });

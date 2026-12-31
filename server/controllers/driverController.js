@@ -244,10 +244,12 @@ exports.getDriverEarnings = async (req, res, next) => {
       ? Number(driver.salary.base)
       : (isSanand ? 20000 : (Number(driver.salary?.base) || 0));
 
-    const dailyAllowance = (driver.salary?.dailyAllowance && Number(driver.salary.dailyAllowance) > 0)
-      ? Number(driver.salary.dailyAllowance)
-      : (driver.salary?.perDay && Number(driver.salary.perDay) > 0)
-        ? Number(driver.salary.perDay)
+    const hasExplicitDA = driver.salary?.dailyAllowance !== undefined && driver.salary?.dailyAllowance !== null;
+    const hasExplicitPerDay = driver.salary?.perDay !== undefined && driver.salary?.perDay !== null;
+    const dailyAllowance = hasExplicitDA
+      ? (Number(driver.salary.dailyAllowance) || 0)
+      : hasExplicitPerDay
+        ? (Number(driver.salary.perDay) || 0)
         : (isSanand ? 100 : 0);
 
     const salaryPerTrip = (driver.salary?.perTrip || 0) * summary.totalTrips;

@@ -211,10 +211,13 @@ export default function DriverDetailPage() {
       const isSanand = !driver.assignedPlant || 
                        String(driver.assignedPlant).toLowerCase().includes('sanand') ||
                        (driver.currentVehicle && String(driver.currentVehicle.plant).toLowerCase().includes('sanand'));
-      const defaultBase = (driver.salary?.base && Number(driver.salary.base) > 0) ? driver.salary.base : (isSanand ? 20000 : 0);
-      const defaultPerDay = (driver.salary?.dailyAllowance && Number(driver.salary.dailyAllowance) > 0)
+      const hasExplicitBase = driver.salary?.base !== undefined && driver.salary?.base !== null;
+      const defaultBase = hasExplicitBase ? driver.salary.base : (isSanand ? 20000 : 0);
+      const hasExplicitDA = driver.salary?.dailyAllowance !== undefined && driver.salary?.dailyAllowance !== null;
+      const hasExplicitPerDay = driver.salary?.perDay !== undefined && driver.salary?.perDay !== null;
+      const defaultPerDay = hasExplicitDA
         ? driver.salary.dailyAllowance
-        : ((driver.salary?.perDay && Number(driver.salary.perDay) > 0) ? driver.salary.perDay : (isSanand ? 100 : 0));
+        : (hasExplicitPerDay ? driver.salary.perDay : (isSanand ? 100 : 0));
 
       reset({
         name: driver?.name || '',

@@ -874,13 +874,13 @@ function buildVehicleDriverExpenseMap({
     else if (a.status === 'paid_leave') rec.paidLeave++;
   });
 
-  const tripStatsByKey = new Map(); // `${y}-${m}:${dId}` -> { days: Set, vehCounts: Map<vId, count> }
+  const tripStatsByKey = new Map(); // `${y}-${m}:${dId}` -> { days: Set, vehCounts: Map<vId, count>, completedVehCounts: Map<vId, count> }
   allTrips.forEach((t) => {
     const dId = extractDocId(t.driver);
     const ym = getYearMonth(t.actualArrival || t.scheduledDeparture || t.createdAt || t.date);
     if (!dId || !ym) return;
     const key = `${ym.year}-${ym.month}:${dId}`;
-    if (!tripStatsByKey.has(key)) tripStatsByKey.set(key, { days: new Set(), vehCounts: new Map() });
+    if (!tripStatsByKey.has(key)) tripStatsByKey.set(key, { days: new Set(), vehCounts: new Map(), completedVehCounts: new Map() });
     const st = tripStatsByKey.get(key);
     const dStr = t.actualArrival || t.scheduledDeparture || t.createdAt;
     if (dStr) {
@@ -888,7 +888,12 @@ function buildVehicleDriverExpenseMap({
       if (!isNaN(parsed.getTime())) st.days.add(parsed.toISOString().slice(0, 10));
     }
     const vId = resolveVehicleId(t.vehicle);
-    if (vId) st.vehCounts.set(vId, (st.vehCounts.get(vId) || 0) + 1);
+    if (vId) {
+      st.vehCounts.set(vId, (st.vehCounts.get(vId) || 0) + 1);
+      if (t.status === 'completed') {
+        st.completedVehCounts.set(vId, (st.completedVehCounts.get(vId) || 0) + 1);
+      }
+    }
   });
 
   // Evaluate each bucket
@@ -917,6 +922,12 @@ function buildVehicleDriverExpenseMap({
 
       let earnedSalary = 0;
       let earnedDA = 0;
+      const perTripRate = Number(d.salary?.perTrip) || 0;
+      let completedTripsTotal = 0;
+      if (tStats && tStats.completedVehCounts) {
+        tStats.completedVehCounts.forEach((cnt) => { completedTripsTotal += cnt; });
+      }
+      const earnedPerTripTotal = (!settled && perTripRate > 0) ? Math.round(perTripRate * completedTripsTotal) : 0;
 
       if (settled) {
         earnedSalary = Number(settled.baseSalary) || 0;
@@ -936,10 +947,12 @@ function buildVehicleDriverExpenseMap({
           const salaryBase = (d.salary?.base && Number(d.salary.base) > 0)
             ? Number(d.salary.base)
             : (isSanand ? 20000 : (Number(d.salary?.base) || 0));
-          const dailyAllowance = (d.salary?.dailyAllowance && Number(d.salary.dailyAllowance) > 0)
-            ? Number(d.salary.dailyAllowance)
-            : (d.salary?.perDay && Number(d.salary.perDay) > 0)
-              ? Number(d.salary.perDay)
+          const hasExplicitDA = d.salary?.dailyAllowance !== undefined && d.salary?.dailyAllowance !== null;
+          const hasExplicitPerDay = d.salary?.perDay !== undefined && d.salary?.perDay !== null;
+          const dailyAllowance = hasExplicitDA
+            ? (Number(d.salary.dailyAllowance) || 0)
+            : hasExplicitPerDay
+              ? (Number(d.salary.perDay) || 0)
               : (isSanand ? 100 : 0);
 
           earnedSalary = presentDays >= totalMonthDays
@@ -949,7 +962,7 @@ function buildVehicleDriverExpenseMap({
         }
       }
 
-      if (earnedSalary <= 0 && earnedDA <= 0) return;
+      if (earnedSalary <= 0 && earnedDA <= 0 && earnedPerTripTotal <= 0) return;
 
       // Attribute to vehicle(s) driven in this month, or fallback to assigned vehicle
       if (tStats && tStats.vehCounts.size > 0) {
@@ -957,11 +970,13 @@ function buildVehicleDriverExpenseMap({
         tStats.vehCounts.forEach((cnt) => { totalTripCount += cnt; });
         tStats.vehCounts.forEach((cnt, vId) => {
           const ratio = cnt / totalTripCount;
-          addComp(vId, Math.round(earnedSalary * ratio), Math.round(earnedDA * ratio));
+          const vCompletedTrips = tStats.completedVehCounts?.get(vId) || 0;
+          const vPerTrip = (!settled && perTripRate > 0) ? Math.round(perTripRate * vCompletedTrips) : 0;
+          addComp(vId, Math.round(earnedSalary * ratio), Math.round(earnedDA * ratio) + vPerTrip);
         });
       } else {
         const assignedVId = driverAssignedVehicleMap.get(dId);
-        if (assignedVId) addComp(assignedVId, earnedSalary, earnedDA);
+        if (assignedVId) addComp(assignedVId, earnedSalary, earnedDA + earnedPerTripTotal);
       }
     });
 

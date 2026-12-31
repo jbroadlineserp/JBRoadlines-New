@@ -467,8 +467,8 @@ export default function DriversPage() {
                           {row.assignedPlant || <span className="text-surface-500 italic">Unassigned</span>}
                         </span>
                       </td>
-                      <td className="p-3 text-right font-medium text-surface-200">{formatCurrency(row.salaryBase || 20000)}</td>
-                      <td className="p-3 text-right font-medium text-emerald-400">+{formatCurrency(row.dailyAllowance || 100)}/d</td>
+                      <td className="p-3 text-right font-medium text-surface-200">{formatCurrency(row.salaryBase ?? 0)}</td>
+                      <td className="p-3 text-right font-medium text-emerald-400">+{formatCurrency(row.dailyAllowance ?? 0)}/d</td>
                       <td className="p-3 text-right font-medium text-green-600">+{formatCurrency(row.incentive)}</td>
                       <td className="p-3 text-right font-medium text-red-500">-{formatCurrency(row.loadingCharges)}</td>
                       <td className="p-3 text-right font-medium text-red-500">-{formatCurrency(row.unloadingCharges)}</td>

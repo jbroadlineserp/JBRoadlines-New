@@ -240,9 +240,9 @@ exports.calculateMonthlySettlement = async (req, res, next) => {
       status: { $ne: 'cancelled' }
     });
 
-    // 1. Read per-trip rate and trip count (actual incentive calculated below based on DA vs PerTrip mutual exclusivity)
+    // 1. Read per-trip rate and completed trip count
     const perTripRate = Number(driver.salary?.perTrip) || 0;
-    const completedTripsCount = trips.length;
+    const completedTripsCount = trips.filter(t => t.status === 'completed').length;
 
     // 2. Monthly Advance: Auto-sum from driver ledger entries with type 'advance' for that month
     // If ledger has entries, sum them. Otherwise fallback to driver.monthlyAdvance
@@ -360,48 +360,28 @@ exports.calculateMonthlySettlement = async (req, res, next) => {
       ? Number(driver.salary.base)
       : (isSanand ? 20000 : (Number(driver.salary?.base) || 0));
 
-    const dailyAllowance = (driver.salary?.dailyAllowance && Number(driver.salary.dailyAllowance) > 0)
-      ? Number(driver.salary.dailyAllowance)
-      : (driver.salary?.perDay && Number(driver.salary.perDay) > 0)
-        ? Number(driver.salary.perDay)
+    const hasExplicitDA = driver.salary?.dailyAllowance !== undefined && driver.salary?.dailyAllowance !== null;
+    const hasExplicitPerDay = driver.salary?.perDay !== undefined && driver.salary?.perDay !== null;
+    const dailyAllowance = hasExplicitDA
+      ? (Number(driver.salary.dailyAllowance) || 0)
+      : hasExplicitPerDay
+        ? (Number(driver.salary.perDay) || 0)
         : (isSanand ? 100 : 0);
 
-    // Mutual exclusivity: Daily Allowance vs Per Trip
-    // If DA > 0 in profile: dailyAllowanceAmount = workingDays * DA rate, incentive = 0
-    // If perTrip > 0 in profile: dailyAllowanceAmount = 0, incentive = trips * perTripRate
-    // If neither: dailyAllowanceAmount = 0, incentive = 0
-    // Base salary is always attendance-based prorated
-    let baseSalary = 0;
-    let dailyAllowanceAmount = 0;
-    let incentive = 0;
+    // Daily Allowance (based on attendance workingDays) and Per Trip (based on completed trips)
+    // Both can apply independently or together if configured on the driver profile
+    const tripIncentive = perTripRate > 0 ? Math.round(perTripRate * completedTripsCount) : 0;
+    const earnedBase = workingDays <= 0
+      ? 0
+      : (workingDays >= totalMonthDays
+          ? baseSalaryConfigured
+          : Math.round((baseSalaryConfigured / totalMonthDays) * workingDays));
 
-    const tripIncentive = perTripRate > 0 ? (perTripRate * completedTripsCount) : 0;
-
-    if (workingDays <= 0) {
-      baseSalary = 0;
-      dailyAllowanceAmount = 0;
-      incentive = 0;
-    } else {
-      const earnedBase = workingDays >= totalMonthDays
-        ? baseSalaryConfigured
-        : Math.round((baseSalaryConfigured / totalMonthDays) * workingDays);
-
-      baseSalary = earnedBase;
-
-      if (dailyAllowance > 0) {
-        // DA mode: DA is separate, incentive = 0
-        dailyAllowanceAmount = Math.round(dailyAllowance * workingDays);
-        incentive = 0;
-      } else if (perTripRate > 0) {
-        // Per Trip mode: DA = 0, incentive = trips * perTripRate
-        dailyAllowanceAmount = 0;
-        incentive = tripIncentive;
-      } else {
-        // Neither set
-        dailyAllowanceAmount = 0;
-        incentive = 0;
-      }
-    }
+    const baseSalary = earnedBase;
+    const dailyAllowanceAmount = (workingDays > 0 && dailyAllowance > 0)
+      ? Math.round(dailyAllowance * workingDays)
+      : 0;
+    const incentive = tripIncentive;
 
     const totalEarnings = baseSalary + dailyAllowanceAmount + incentive;
     const totalDeductions = loadingCharges + unloadingCharges + kharchi + advances + otherExpenses;
@@ -646,11 +626,15 @@ exports.getDriverDashboardSummary = async (req, res, next) => {
     });
 
     const driverTripDaysMap = {};
+    const driverCompletedTripsMap = {};
     monthTrips.forEach((t) => {
       const dKey = t.driver ? String(t.driver) : '';
       if (!driverTripDaysMap[dKey]) driverTripDaysMap[dKey] = new Set();
       const d = t.actualArrival || t.scheduledDeparture || t.createdAt;
       if (d) driverTripDaysMap[dKey].add(new Date(d).toISOString().slice(0, 10));
+      if (t.status === 'completed' && dKey) {
+        driverCompletedTripsMap[dKey] = (driverCompletedTripsMap[dKey] || 0) + 1;
+      }
     });
 
     const totalMonthDays = new Date(year, month, 0).getDate() || 30;
@@ -671,14 +655,17 @@ exports.getDriverDashboardSummary = async (req, res, next) => {
         ? Number(d.salary.base)
         : (isSanand ? 20000 : (Number(d.salary?.base) || 0));
 
-      const dailyAllowance = (d.salary?.dailyAllowance && Number(d.salary.dailyAllowance) > 0)
-        ? Number(d.salary.dailyAllowance)
-        : (d.salary?.perDay && Number(d.salary.perDay) > 0)
-          ? Number(d.salary.perDay)
+      const hasExplicitDA = d.salary?.dailyAllowance !== undefined && d.salary?.dailyAllowance !== null;
+      const hasExplicitPerDay = d.salary?.perDay !== undefined && d.salary?.perDay !== null;
+      const dailyAllowance = hasExplicitDA
+        ? (Number(d.salary.dailyAllowance) || 0)
+        : hasExplicitPerDay
+          ? (Number(d.salary.perDay) || 0)
           : (isSanand ? 100 : 0);
 
       const settled = settlementMap[dId];
       const driverPerTrip = Number(d.salary?.perTrip) || 0;
+      const completedTripsCount = driverCompletedTripsMap[dId] || 0;
 
       const monthlyAdvance = settled ? (settled.monthlyAdvance || 0) : ((mStats['advance'] && mStats['advance'] > 0) ? mStats['advance'] : (d.monthlyAdvance || 0));
       const loadingCharges = mStats['loading_charges'] || 0;
@@ -710,20 +697,19 @@ exports.getDriverDashboardSummary = async (req, res, next) => {
 
       if (settled) {
         calculatedBaseSalary = settled.baseSalary || 0;
-        incentive = settled.incentive || 0;
+        incentive = (settled.dailyAllowanceAmount || 0) + (settled.incentive || 0);
         totalEarnings = settled.totalEarnings || 0;
-      } else if (presentDays <= 0) {
-        calculatedBaseSalary = 0;
-        incentive = 0;
-        totalEarnings = 0;
       } else {
-        const earnedBase = presentDays >= totalMonthDays
-          ? salaryBase
-          : Math.round((salaryBase / totalMonthDays) * presentDays);
+        const earnedBase = presentDays <= 0
+          ? 0
+          : (presentDays >= totalMonthDays
+              ? salaryBase
+              : Math.round((salaryBase / totalMonthDays) * presentDays));
 
         calculatedBaseSalary = earnedBase;
-        const earnedDA = dailyAllowance > 0 ? Math.round(dailyAllowance * presentDays) : 0;
-        incentive = earnedDA;
+        const earnedDA = (presentDays > 0 && dailyAllowance > 0) ? Math.round(dailyAllowance * presentDays) : 0;
+        const earnedPerTrip = driverPerTrip > 0 ? Math.round(driverPerTrip * completedTripsCount) : 0;
+        incentive = earnedDA + earnedPerTrip;
         totalEarnings = calculatedBaseSalary + incentive;
       }
 

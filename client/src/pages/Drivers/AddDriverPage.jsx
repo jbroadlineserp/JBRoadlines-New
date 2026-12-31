@@ -101,6 +101,7 @@ export default function AddDriverPage() {
       ...data,
       salary: {
         base: Number(data.salary.base),
+        dailyAllowance: Number(data.salary.perDay),
         perDay: Number(data.salary.perDay),
         perKm: Number(data.salary.perDay),
         perTrip: Number(data.salary.perTrip)

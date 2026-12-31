@@ -233,7 +233,7 @@ exports.getFinanceSummary = async (req, res, next) => {
       Trip.getMonthHeaders(monthKeys),
       Expense.getMonthHeaders(monthKeys),
       Invoice.getMonthHeaders(monthKeys),
-      ManualRevenue.find({}),
+      ManualRevenue.find({}).limit(50000),
     ]);
 
     const manualRevSum = (allManualRevenues || []).reduce((s, mr) => {
@@ -333,7 +333,7 @@ exports.getCashflow = async (req, res, next) => {
       Trip.getMonthHeaders(monthKeys),
       Expense.getMonthHeaders(monthKeys),
       Invoice.getMonthHeaders(monthKeys),
-      ManualRevenue.find({}),
+      ManualRevenue.find({}).limit(50000),
     ]);
 
     const tripMap = new Map(tripHeaders.map((h) => [h.monthKey, h]));
@@ -527,8 +527,8 @@ exports.getRevenueReports = async (req, res, next) => {
     if (!fromDate && !toDate) {
       const [tripHeaders, allVehicles, allManualRevenues] = await Promise.all([
         Trip.getMonthHeaders(),
-        Vehicle.find({}),
-        ManualRevenue.find({}),
+        Vehicle.find({}).limit(5000),
+        ManualRevenue.find({}).limit(50000),
       ]);
 
       const vehMap = {};
@@ -638,10 +638,10 @@ exports.getRevenueReports = async (req, res, next) => {
     if (toDate) tripFilter.scheduledDeparture.$lte = toDate;
 
     const [allTrips, allVehicles, allPlants, allManualRevenues] = await Promise.all([
-      Trip.find(tripFilter),
-      Vehicle.find({}),
-      Plant.find({}),
-      ManualRevenue.find({}),
+      Trip.find(tripFilter).limit(50000),
+      Vehicle.find({}).limit(5000),
+      Plant.find({}).limit(1000),
+      ManualRevenue.find({}).limit(50000),
     ]);
 
     const vehMap = {};
@@ -1144,15 +1144,15 @@ exports.getVehicleProfitability = async (req, res, next) => {
 
     const vehicleFilter = vehicleId ? { _id: vehicleId } : {};
     const [allVehicles, allPlants, allTrips, allExpenses, allDrivers, allSettlements, allAttendance, allLedgerEntries, allManualRevenues] = await Promise.all([
-      Vehicle.find(vehicleFilter),
-      Plant.find({}),
-      Trip.find(tripFilter),
-      Expense.find(expFilter),
-      Driver.find({}),
-      DriverSettlement.find(settleFilter),
-      DriverAttendance.find(attFilter),
-      LedgerEntry.find(ledFilter),
-      ManualRevenue.find({}),
+      Vehicle.find(vehicleFilter).limit(5000),
+      Plant.find({}).limit(1000),
+      Trip.find(tripFilter).limit(50000),
+      Expense.find(expFilter).limit(50000),
+      Driver.find({}).limit(5000),
+      DriverSettlement.find(settleFilter).limit(10000),
+      DriverAttendance.find(attFilter).limit(100000),
+      LedgerEntry.find(ledFilter).limit(50000),
+      ManualRevenue.find({}).limit(50000),
     ]);
 
     const vehicleDriverExpenseMap = buildVehicleDriverExpenseMap({
@@ -1332,26 +1332,48 @@ exports.getVehicleProfitability = async (req, res, next) => {
 
       // 3. Vehicle-wise EMI Management & Calculation:
       // EMI is only included when the vehicle has an explicitly configured emiAmount > 0.
-      // If current date is before or on Loan Closing Date, include configured EMI Amount.
-      // Once current date is after Loan Closing Date (or no EMI configured), automatically show 0 EMI.
+      // For a single month, apply 1x EMI if that month is on or before Loan Closing Date.
+      // For All Months / yearly view, apply EMI for each active month (trips/expenses) on or before Loan Closing Date.
       const configuredEmi = (vehicle.emiAmount !== undefined && vehicle.emiAmount !== null && Number(vehicle.emiAmount) > 0)
         ? Number(vehicle.emiAmount)
         : 0;
       const loanClosingDateVal = vehicle.loanClosingDate || vehicle.documents?.loanClosing?.expiryDate || null;
+      const closingDate = loanClosingDateVal ? new Date(loanClosingDateVal) : null;
+      if (closingDate) closingDate.setHours(23, 59, 59, 999);
 
       let vehicleEmi = 0;
       if (configuredEmi > 0) {
-        if (loanClosingDateVal) {
-          const closingDate = new Date(loanClosingDateVal);
-          closingDate.setHours(23, 59, 59, 999);
-          const now = new Date();
-          if (now <= closingDate) {
+        if (targetYear && targetMonth) {
+          const monthStart = new Date(targetYear, targetMonth - 1, 1);
+          if (!closingDate || monthStart <= closingDate) {
             vehicleEmi = configuredEmi;
-          } else {
-            vehicleEmi = 0;
           }
         } else {
-          vehicleEmi = configuredEmi;
+          const activeMonths = new Set();
+          vehicleTrips.forEach(t => {
+            const ym = getYearMonth(t.scheduledDeparture || t.createdAt || t.date);
+            if (ym) activeMonths.add(`${ym.year}-${String(ym.month).padStart(2, '0')}`);
+          });
+          vehicleExpenses.forEach(e => {
+            const ym = getYearMonth(e.expenseDate || e.createdAt || e.date);
+            if (ym) activeMonths.add(`${ym.year}-${String(ym.month).padStart(2, '0')}`);
+          });
+          if (activeMonths.size === 0) {
+            const now = new Date();
+            if (!closingDate || now <= closingDate) {
+              vehicleEmi = configuredEmi;
+            }
+          } else {
+            let emiMonths = 0;
+            activeMonths.forEach(ymStr => {
+              const [yS, mS] = ymStr.split('-');
+              const monthStart = new Date(Number(yS), Number(mS) - 1, 1);
+              if (!closingDate || monthStart <= closingDate) {
+                emiMonths++;
+              }
+            });
+            vehicleEmi = configuredEmi * emiMonths;
+          }
         }
       }
 
